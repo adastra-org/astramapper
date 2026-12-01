@@ -30,8 +30,13 @@ aes = "0.9"
 meshopt = "0.7.0"
 sha2.workspace = true
 
-# Examples have `test = false` by default; this one carries unit tests of the
+# Examples have `test = false` by default. `asset_index` carries unit tests of the
 # index rules and an end-to-end test over a synthetic resource folder.
 [[example]]
 name = "asset_index"
+test = true
+
+# Its rule checks have unit tests; `cargo test` runs them.
+[[example]]
+name = "map_audit"
 test = true
