@@ -3,7 +3,7 @@
 // CodeWalker.Core, which can serialise a .yft.
 //
 //   YftWriter info  <in.yft>
-//   YftWriter apply <in.yft> <plan.bin> <out.yft>
+//   YftWriter apply <in.yft> <plan.bin> <out.yft> [--lod-dist high,med,low,vlow]
 //
 // plan.bin (little-endian):
 //   u32 magic 'YPLN' (0x4E4C5059), u32 version (2), u32 entries
@@ -63,9 +63,11 @@ public static class YftWriter
         }
         if (args.Length >= 4 && args[0] == "apply")
         {
+            float[] lodDist = null;
+            if (args.Length >= 6 && args[4] == "--lod-dist") lodDist = ParseLodDist(args[5]);
             var yft = Load(args[1]);
             string before = Describe(yft, "before");
-            Apply(yft, args[2]);
+            Apply(yft, args[2], lodDist);
             byte[] bytes = yft.Save();
             File.WriteAllBytes(args[3], bytes);
             string after = Describe(yft, "after");
@@ -74,6 +76,19 @@ public static class YftWriter
         }
         Console.Error.WriteLine("usage: YftWriter info <in.yft> | apply <in.yft> <plan.bin> <out.yft>");
         return 2;
+    }
+
+    static float[] ParseLodDist(string text)
+    {
+        string[] parts = text.Split(',');
+        if (parts.Length != 4) throw new Exception("--lod-dist needs four numbers");
+        var d = new float[4];
+        for (int i = 0; i < 4; i++)
+        {
+            d[i] = float.Parse(parts[i], System.Globalization.CultureInfo.InvariantCulture);
+            if (d[i] <= 0 || (i > 0 && d[i] <= d[i - 1])) throw new Exception("--lod-dist must be positive and increasing");
+        }
+        return d;
     }
 
     static YftFile Load(string path)
@@ -286,7 +301,7 @@ public static class YftWriter
         return g;
     }
 
-    static void Apply(YftFile yft, string planPath)
+    static void Apply(YftFile yft, string planPath, float[] lodDist)
     {
         var drawables = Drawables(yft.Fragment);
         var plan = ReadPlan(planPath);
@@ -294,6 +309,7 @@ public static class YftWriter
         // Pass 1: new LODs and edits to the high LOD all read the ORIGINAL high
         // vertex data, so LODs go first and the high LOD is compacted last.
         var touched = new HashSet<int>();
+        var gained = new HashSet<int>(); // drawables that got a LOD level they did not have
         foreach (var e in plan)
         {
             if (e.Lod == 0) continue;
@@ -305,6 +321,7 @@ public static class YftWriter
                 arr = new DrawableModel[high.Length];
                 for (int m = 0; m < high.Length; m++) arr[m] = CloneShell(high[m]);
                 SetLod(d, e.Lod, arr);
+                gained.Add(e.Drawable);
             }
             arr[e.Model].Geometries[e.Geometry] = CloneGeometry(high[e.Model].Geometries[e.Geometry], e.Indices);
             touched.Add(e.Drawable);
@@ -330,8 +347,15 @@ public static class YftWriter
         foreach (int i in touched)
         {
             var d = drawables[i];
-            // a new LOD level has to be reachable at some distance: keep the high
-            // distance for the high LOD and spread the rest, unless already set
+            // A new LOD level is only chosen if its switch distance is past the previous level's. The distances
+            // are the author's, so they change only when --lod-dist is given, and only for drawables that gained a level.
+            if (lodDist != null && gained.Contains(i))
+            {
+                d.LodDistHigh = lodDist[0];
+                d.LodDistMed = lodDist[1];
+                d.LodDistLow = lodDist[2];
+                d.LodDistVlow = lodDist[3];
+            }
             for (int lod = 1; lod <= 3; lod++)
             {
                 var arr = GetLod(d, lod);

@@ -41,9 +41,10 @@ yft_optimize optimize car.yft --out-dir out --backup-dir backups --lods --high-r
 yft_optimize rollback backups/car.<ts>.manifest.json
 ```
 
-- `--high-ratio r` simplifies the high LOD to share `r` of its triangles (default 1: untouched). meshoptimizer edge collapse, attributes (normals, UV) weighted, vertex cache reordered. A per-part error cap (1% of the part's extent for the high LOD) is a limit, not a goal: when it binds, the result is bigger than the target and the report says so.
+- `--high-ratio r` simplifies the high LOD to share `r` of its triangles (default 1: untouched). meshoptimizer edge collapse, attributes (normals, UV) weighted, vertex cache reordered. A per-part error cap (1% of the part's extent for the high LOD) is a limit, not a goal: when it binds, the result is bigger than the target (compare tris before/after in the report). The reported error is that of the mesh actually kept.
 - `--lods` creates the medium, low and very-low LODs that are missing, at 50%, 25% and 10% of the (new) high LOD, with error caps of 2%, 5% and 15%. Existing LODs are never replaced.
 - `--lock-border` keeps open borders fixed (windows, thin shells).
+- `--lod-dist h,m,l,v` sets the LOD switch distances (four increasing numbers, e.g. `20,50,120,300`) of the drawables that gain a LOD. Without it the distances are left alone, and many vehicles ship with `9998` on all four, which means the generated LODs are never chosen in game: the report then carries a `warnings` entry per drawable. Check the current values with `YftWriter info file.yft`.
 - Every drawable of the fragment is processed, in the same order `read_named_fragments` uses (main, cloth, array, physics-LOD children: doors, wheels).
 
 Safety net:

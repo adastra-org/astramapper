@@ -11,6 +11,9 @@
 //!     [--lods]             generate the medium/low/very-low LODs that are missing
 //!     [--regen-lods]       with --lods, also replace LODs that exist (not implemented: refuses)
 //!     [--lock-border]      keep open mesh borders fixed
+//!     [--lod-dist h,m,l,v] LOD switch distances for drawables that gain a LOD (four increasing numbers).
+//!                          Without it the distances are left as they are and the report warns when the new LODs
+//!                          would never be selected
 //!     [--apply --backup-dir <dir>]   replace the original, after backing it up
 //! yft_optimize rollback <manifest.json> [--force]
 //! ```
@@ -29,8 +32,7 @@ use cw_core::resources::{read_named_fragments, Lod};
 use cw_core::rpf::entry::size_from_flags;
 use flate2::read::DeflateDecoder;
 use meshopt::{
-    optimize_vertex_cache, simplify, simplify_with_attributes_and_locks, SimplifyOptions,
-    VertexDataAdapter,
+    optimize_vertex_cache, simplify_with_attributes_and_locks, SimplifyOptions, VertexDataAdapter,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -189,6 +191,8 @@ fn reduce(
     } else {
         SimplifyOptions::None
     };
+    // The error of the mesh that is actually kept (attributes included), not of a second position-only run.
+    let mut gerr = 0f32;
     let out = simplify_with_attributes_and_locks(
         &idx,
         &adapter,
@@ -199,10 +203,8 @@ fn reduce(
         target,
         max_error,
         options,
-        None,
+        Some(&mut gerr),
     );
-    let mut gerr = 0f32;
-    let _ = simplify(&idx, &adapter, target, max_error, options, Some(&mut gerr));
     (optimize_vertex_cache(&out, vcount), gerr)
 }
 
@@ -278,6 +280,21 @@ fn optimize(args: &[String]) -> Res<()> {
     if !(0.05..=1.0).contains(&high_ratio) {
         return Err("--high-ratio must be between 0.05 and 1".into());
     }
+    let lod_dist: Option<String> = match arg_value(args, "--lod-dist") {
+        Some(v) => {
+            let d = v
+                .split(',')
+                .map(|x| x.trim().parse::<f32>().map_err(|_| "bad --lod-dist"))
+                .collect::<Result<Vec<f32>, &str>>()?;
+            if d.len() != 4 || d[0] <= 0.0 || d.windows(2).any(|w| w[1] <= w[0]) {
+                return Err(
+                    "--lod-dist needs four increasing distances, e.g. 20,50,120,300".into(),
+                );
+            }
+            Some(v)
+        }
+        None => None,
+    };
     let backup_dir = arg_value(args, "--backup-dir").map(PathBuf::from);
     if apply && backup_dir.is_none() {
         return Err("--apply needs --backup-dir".into());
@@ -376,13 +393,12 @@ fn optimize(args: &[String]) -> Res<()> {
             writer.display()
         ));
     }
-    let run = Command::new(&writer)
-        .arg("apply")
-        .arg(&input)
-        .arg(&plan_path)
-        .arg(&out_path)
-        .output()
-        .map_err(|e| format!("run writer: {e}"))?;
+    let mut cmd = Command::new(&writer);
+    cmd.arg("apply").arg(&input).arg(&plan_path).arg(&out_path);
+    if let Some(d) = &lod_dist {
+        cmd.arg("--lod-dist").arg(d);
+    }
+    let run = cmd.output().map_err(|e| format!("run writer: {e}"))?;
     if !run.status.success() {
         return Err(format!(
             "writer failed: {}",
@@ -440,6 +456,32 @@ fn optimize(args: &[String]) -> Res<()> {
     }
     let ok = problems.is_empty();
 
+    // A generated LOD is only used if its switch distance is past the previous level's. The writer leaves the
+    // distances alone unless --lod-dist is given, so say when they would keep the new LODs from ever being chosen.
+    let mut warnings: Vec<String> = Vec::new();
+    for (di, a) in after.drawables.iter().enumerate() {
+        let gained = before
+            .drawables
+            .get(di)
+            .is_some_and(|b| (1..4).any(|li| b.lods[li].is_none() && a.lods[li].is_some()));
+        if !gained {
+            continue;
+        }
+        let Some(all) = writer_stats["after"][di]["lod_dist"].as_array() else {
+            continue;
+        };
+        let dist: Vec<f64> = (0..4)
+            .filter(|&li| a.lods[li].is_some())
+            .filter_map(|li| all.get(li).and_then(Value::as_f64))
+            .collect();
+        if dist.windows(2).any(|w| w[1] <= w[0]) {
+            warnings.push(format!(
+                "{} (drawable {di}): LOD distances {dist:?} do not increase, so the new LODs may never be selected in game; pass --lod-dist",
+                a.name
+            ));
+        }
+    }
+
     // --- report -----------------------------------------------------------
     let lod_names = ["high", "medium", "low", "veryLow"];
     let mut rows = Vec::new();
@@ -473,9 +515,10 @@ fn optimize(args: &[String]) -> Res<()> {
         "input": input.display().to_string(),
         "sha256_before": sha_before, "sha256_after": sha_after,
         "bytes_before": original.len(), "bytes_after": result.len(),
-        "params": { "high_ratio": high_ratio, "lods": want_lods, "lock_border": lock },
+        "params": { "high_ratio": high_ratio, "lods": want_lods, "lock_border": lock, "lod_dist": lod_dist },
         "rows": rows,
         "verification": { "ok": ok, "problems": problems },
+        "warnings": warnings,
         "writer": writer_stats,
     });
     std::fs::write(
@@ -513,6 +556,12 @@ fn optimize(args: &[String]) -> Res<()> {
         md.push_str("\nProblems:\n");
         for p in &problems {
             md.push_str(&format!("- {p}\n"));
+        }
+    }
+    if !warnings.is_empty() {
+        md.push_str("\nWarnings:\n");
+        for w in &warnings {
+            md.push_str(&format!("- {w}\n"));
         }
     }
     std::fs::write(out_dir.join(format!("{name}.report.md")), &md).map_err(|e| e.to_string())?;

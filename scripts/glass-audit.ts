@@ -62,12 +62,12 @@ const exe = resolve(
 const metas: { model: string; flags: string[]; meta: string }[] = []
 for (const f of new Glob('**/vehicles.meta').scanSync({ cwd: root, absolute: true })) {
   const text = readFileSync(f, 'utf8')
-  for (const m of text.matchAll(
-    /<modelName>([^<]+)<\/modelName>[\s\S]*?<flags>([^<]*)<\/flags>/g,
-  )) {
+  // One segment per item: from a modelName to the next one, so an item without <flags> cannot borrow the next item's.
+  for (const m of text.matchAll(/<modelName>([^<]+)<\/modelName>([\s\S]*?)(?=<modelName>|$)/g)) {
+    const flags = /<flags>([^<]*)<\/flags>/.exec(m[2])?.[1] ?? ''
     metas.push({
       model: m[1].trim().toLowerCase(),
-      flags: m[2].match(/FLAG_[A-Za-z0-9_]+/g) ?? [],
+      flags: flags.match(/FLAG_[A-Za-z0-9_]+/g) ?? [],
       meta: f,
     })
   }
@@ -89,6 +89,11 @@ const glassByFile = new Map<string, GlassJson>()
 for (let i = 0; i < wanted.length; i += 60) {
   const batch = wanted.slice(i, i + 60)
   const r = spawnSync(exe, ['--json', ...batch], { encoding: 'utf8', maxBuffer: 1 << 28 })
+  if (r.error || r.stdout == null) {
+    console.error(`could not run ${exe}: ${r.error?.message ?? 'no output'}
+build it: cargo build --release -p cw-core --example yft_glass`)
+    process.exit(1)
+  }
   for (const line of r.stdout.split('\n')) {
     if (!line.trim()) continue
     const j = JSON.parse(line) as GlassJson
