@@ -84,6 +84,30 @@ Context: the client crashes with `MapDataLoadedNode Pool Full, Size == 1100` whe
 
 Merge proposals: YMAPs of the same map, the same LOD class (detail or coarse), whose entity centres fall in the same cell, when the merged streaming box stays under `hugeExtentM`. Excluded: vanilla overrides, MLOs, and mixed-LOD files. Groups are sorted by YMAPs saved.
 
+## 4. Model cost audit: `map_model_audit`
+
+```bash
+cargo build --release -p cw-core --example map_model_audit
+./target/release/examples/map_model_audit.exe "E:/FiveM/Astra/resources" --out map-model-audit.json
+```
+
+Sibling of `vehicle_audit` for the map files it does not cover. Scans loose `.ydr` / `.ydd` / `.ybn` / `.ymap` / `.ytd` in parallel, groups them by (resource, model) and writes one JSON in the same shape: bytes on disk split by kind, texture bytes, triangles per LOD, collision triangles (`.ybn`), YMAP entity and MLO-instance counts, and flags. The shared thresholds come from `cw_core::loose` (heavy tris, missing LODs, low-res); this audit adds `ytd-over-8mb`, the budget line the CI gate fails on.
+
+`duplicateTextures` lists candidates across resources: same texture name, dimensions and format in more than one file, with the bytes one copy would save. The pixels are not compared, so a re-export at the same size reads as a duplicate — confirm in `texture_dupes` before deleting anything.
+
+Costs the audit does not attribute: a `.ymap`'s entities point at archetypes whose models live elsewhere, so a map row carries its own bytes and entity counts, not the bytes of what it places. Join through `archetype_index` output if that total is ever needed.
+
+## 5. Budget gate: `asset-budget.ts`
+
+```bash
+bun scripts/asset-budget.ts map-model-audit.json [vehicle-audit.json ...] \
+    [--budgets scripts/asset-budgets.json] [--changed changed.txt]
+```
+
+Fails (exit 1) when a judged row is over budget: `.ytd` bytes over `maxYtdBytes` (8 MiB starting value), or high triangles over `missingLodTriThreshold` (20k) with no medium or low LOD, or a corrupt streamed file — an unsupported (Gen9) container is not proof of damage and does not fail. With `--changed` (one path per line) only rows touching a changed file are judged; without it, every row is. Both audit shapes (`models`, `vehicles`) are read, snake_case or camelCase. Budgets are starting numbers from the issues, to be retuned from audit output (`asset-budgets.json`).
+
+`.github/workflows/asset-budget.yml` is the CI version, written as a template for `adastra-org/astra`: copy it there, give it a read token for this repo, and a PR that adds a streamed asset over budget goes red mentioning only what it added. In this repo it only smoke-checks the gate itself. The audits scan the whole tree (they have no changed-files mode), which is the slow step.
+
 ## Not done yet
 
 - Absolute counts including the game's own YMAPs. Today the count is only what the server adds.

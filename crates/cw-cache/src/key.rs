@@ -49,7 +49,10 @@ impl Kind {
     pub fn version(self) -> u16 {
         match self {
             Kind::Index => 1,
-            Kind::Model => 4,
+            // v5: model envelopes resolve textures through the CMapParentTxds
+            // parent chain (#32), so a model's bytes can grow textures that a
+            // v4 compile left as flat grey.
+            Kind::Model => 5,
             Kind::Texture => 1,
             Kind::Map => 1,
             Kind::Collision => 1,

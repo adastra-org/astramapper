@@ -24,6 +24,7 @@ use serde::Serialize;
 
 use crate::filetype::FileKind;
 use crate::filetypes::{read_ytyp, Archetype, MloArchetype, MloEntity};
+use crate::meta::parent_txds::{index_parent_txds, ParentTxds};
 use crate::meta::typed::{AssetType, LodLevel};
 use crate::meta::{read_meta, MetaFile};
 use crate::rpf::{EntryRef, RpfManager};
@@ -127,6 +128,11 @@ pub struct ArchetypeIndexes {
     pub mlo: HashMap<u32, MloArchetype>,
     /// Every archetype, interiors included, keyed the same way.
     pub all: HashMap<u32, ArchetypeInfo>,
+    /// Child TXD hash -> parent TXD hash, from every `CMapParentTxds`
+    /// manifest in the install. Rides along here because it is read in the
+    /// same lazy pass texture resolution already triggers; see
+    /// [`crate::meta::parent_txds`].
+    pub parent_txds: ParentTxds,
 }
 
 impl ArchetypeIndexes {
@@ -163,6 +169,9 @@ impl ArchetypeIndexes {
     fn merge(mut self, other: Self) -> Self {
         self.mlo.extend(other.mlo);
         self.all.extend(other.all);
+        for (child, parent) in other.parent_txds {
+            self.parent_txds.entry(child).or_insert(parent);
+        }
         self
     }
 }
@@ -190,12 +199,17 @@ pub fn index_archetypes(manager: &RpfManager, keys: &GtaKeys) -> ArchetypeIndexe
         })
         .collect();
 
-    refs.par_iter()
+    let mut indexes = refs
+        .par_iter()
         .fold(ArchetypeIndexes::default, |mut acc, (reference, size)| {
             acc.absorb(read_archetypes(manager, keys, *reference, *size));
             acc
         })
-        .reduce(ArchetypeIndexes::default, ArchetypeIndexes::merge)
+        .reduce(ArchetypeIndexes::default, ArchetypeIndexes::merge);
+    // Not parallel: the candidate manifests are few and small next to the
+    // `.ytyp` pass, and first-wins merging is order-dependent.
+    indexes.parent_txds = index_parent_txds(manager, keys);
+    indexes
 }
 
 /// One `.ytyp`'s archetypes, or nothing if it will not read.

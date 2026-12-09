@@ -32,6 +32,9 @@ hex zones outlined, terrain missing in the area already visited.
   part's layer textures live in other maps' dictionaries, reached through the
   parent TXD chain (`CMapParentTxds`) that `cw-core` does not read yet, so those
   layers blend as flat grey and the lowland reads pale (`img/terrain/first-visit-after.jpg`).
+  Update (#32): `CMapParentTxds` is now read typed in `cw-core::meta::parent_txds`
+  and walked in `resolve_textures_with`; still `[~]` until re-checked in the app
+  against a real install.
 
 ## Placement
 

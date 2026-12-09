@@ -90,12 +90,33 @@ Rules worth knowing before using it, all in [asset-index.md](asset-index.md):
 - A name provided by two resources is kept once (first by resource path) and listed in `duplicates`, because load order is in the server config, which is not read.
 - `bytes` is size on disk. `_hi` files raise `tris.high` and add to `bytes.model`. A fragment's damaged-part drawables are not counted, so triangles are lower than the audit's.
 
+## 8. Optimize textures: `ytd_optimize`
+
+```bash
+cargo build --release -p cw-core --example ytd_optimize
+
+# plan only: audit + downscale targets, nothing touched
+ytd_optimize plan car.ytd --out-dir out [--body-max 2048] [--interior-max 1024]
+
+# apply an externally recompressed candidate, with backup + manifest
+ytd_optimize optimize car.ytd --candidate car-small.ytd --out-dir out --backup-dir backups --apply
+
+# undo
+ytd_optimize rollback backups/car.<ts>.manifest.json [--force]
+```
+
+The split is deliberate: cw-core is read-only and this environment has no RAGE texture writer or `texconv`, so the recompressor is not invented here. `plan` classifies each texture by name (interior/cabin/dash/seat tokens at the interior cap, everything else at the body cap), preserves aspect, and reports the estimated saving. The candidate is produced outside the repo tooling: extract each DDS (`CodeWalker.Core` writer, like `tools/yft-writer`), downscale by part, recompress BC1/BC3/BC7 with texconv (DirectXTex), regenerate mips, repack as `.ytd`.
+
+`optimize` then does the safety half, same contract as `yft_optimize`: the candidate is re-read with cw-core (same texture names, none larger, all decodable), the report lands in `--out-dir` (`.report.json` / `.report.md` with before/after sizes and the plan), and `--apply` copies the original to `<name>.<sha256>.orig.ytd`, re-reads the copy, writes the manifest and replaces the file atomically. `rollback` refuses a tampered backup or a target that changed since (`--force` overrides only the second). `--apply` without `--candidate` is an error, not a no-op that looks applied.
+
+Not verified: a candidate produced by the external pipeline loading in FiveM. Check a sample in game before running it over a folder; the audit flags (`ytd-over-8mb` and friends) say which files are worth the trip.
+
 ## Not done yet
 
 - `vehicle_flags`: report and fix unknown flags in `vehicles.meta` against the official list.
 - Glass audit and setter: read the flag and the glass material per vehicle, report mismatches, change the material type of the window polygons (needs the writer to handle bounds, which it does not yet).
 
-- Texture side: re-downloading originals for over-compressed textures, versioning, and recompression. The audit only finds them.
+- Texture side: re-downloading originals for over-compressed textures, versioning, and an in-repo recompressor. `ytd_optimize` (section 8) plans and safely applies an externally produced candidate with backup/rollback; the BC recompression itself (writer + texconv) is not in this repo yet. The audit only finds them.
 - Gen9 files (`unsupported-format`) are skipped.
 - Skinned meshes (peds) are untested.
 - Blender/Sollumz path: Blender 5.3 has Sollumz 2.9.1 installed, but Sollumz works on CodeWalker XML, not binary `.yft`, so it is a manual path for now.

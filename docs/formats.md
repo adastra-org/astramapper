@@ -245,17 +245,22 @@ comments `vc1 = m; //needs work!` for the `_cm` variants and "perhaps another
 sampling of the mask is needed" for the others; this port follows the formula
 as written.
 
-**Open question: layer textures outside the model's own chain.** Of the layers
+**Layer textures outside the model's own chain** (#32, done). Of the layers
 `ch1_05_land5` binds, about half (`cs_rsn_tf_mntscrubs002`,
 `cs_rsn_sl_lushgrassrock3`, `dh_ch02_rockface_03/04`, `cs_rsd_ah_roadcut_01a`...)
 are not in the drawable's embedded dictionary, nor in the archetype's
 `textureDictionary`, nor in the model's folder; they sit in other maps' `.ytd`s
 (214 dictionaries hold the five hashes checked). The game gets them through the
 parent TXD chain (`CMapParentTxds` in the maps' `_manifest.ymf`, child ->
-parent dictionary), which `cw-core` does not read (only the generic tree). Until
-it does, a layer that does not resolve is blended as flat grey, which is the
-pale patches left on lowland ground. Tracked in issue #32. Next step: a typed `CMapParentTxds` reader
-and the parent walk in `resolve_textures_with`.
+parent dictionary): `cw-core::meta::parent_txds` reads it typed (RBF, generic
+tree and `gtxd.meta` XML), `index_archetypes` carries the map in
+`ArchetypeIndexes::parent_txds`, and `resolve_textures_with` walks it after the
+archetype's dictionary and before the folder scan — the same place
+`GameFileCache.TryFindTextureInParent` walks it in the reference. Seeded from
+the archetype's `textureDictionary` and, failing that, the model's stem. The
+model cache kind moved to v5 so stale flat-grey compiles are not served. Not
+yet verified against a real install in this environment (no GTA V files);
+unit-tested on synthetic RBF/XML relationships and cycles.
 
 ### Notes on the resource layer
 

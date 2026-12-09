@@ -1,0 +1,72 @@
+name: Asset budget
+
+# TEMPLATE for adastra-org/astra: copy this file there (same path) and add a
+# read token for adastra-org/astramapper as the `ASTRAMAPPER_TOKEN` secret
+# (or flip astramapper public and drop the token). In this repo it only
+# triggers when the gate itself changes, and then judges rows touching
+# those files — of which there are none — so it is a syntax/logic smoke
+# check here, not a gate over streamed assets.
+#
+# What it does in the astra repo: on a PR that touches a `stream/` folder,
+# build the cw-core audits from astramapper, run them over the PR tree, and
+# fail only the rows whose files changed and are over budget
+# (scripts/asset-budgets.json in astramapper). The audits scan the whole
+# tree because they have no changed-files mode; that is the slow step and
+# the reason the trigger is path-filtered.
+
+on:
+  pull_request:
+    paths:
+      - "**/stream/**"
+      - "scripts/asset-budget*"
+      - "scripts/asset-budgets.json"
+      - ".github/workflows/asset-budget.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  budget:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/checkout@v4
+        with:
+          repository: adastra-org/astramapper
+          ref: main
+          token: ${{ secrets.ASTRAMAPPER_TOKEN || secrets.GITHUB_TOKEN }}
+          path: .tool
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Changed streamed files
+        run: |
+          git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- \
+            ':(glob)**/stream/**' > changed.txt
+          cat changed.txt
+          test -s changed.txt || echo "no streamed files changed; nothing to judge"
+
+      - name: Build the audits
+        if: ${{ hashFiles('changed.txt') != '' }}
+        run: |
+          cargo build --release --manifest-path .tool/Cargo.toml \
+            -p cw-core --example vehicle_audit --example map_model_audit
+
+      - name: Audit the tree
+        if: ${{ hashFiles('changed.txt') != '' }}
+        run: |
+          .tool/target/release/examples/vehicle_audit "$PWD" --out vehicle-audit.json
+          .tool/target/release/examples/map_model_audit "$PWD" --out map-model-audit.json
+
+      - name: Budget gate (changed files only)
+        if: ${{ hashFiles('changed.txt') != '' }}
+        run: |
+          bun .tool/scripts/asset-budget.ts vehicle-audit.json map-model-audit.json \
+            --changed changed.txt

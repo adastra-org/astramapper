@@ -644,16 +644,22 @@ pub fn read_model(
 ///
 /// 1. The drawables' own embedded dictionaries, already in memory.
 /// 2. **The archetype's `textureDictionary`**, one hash lookup to one `.ytd`.
-/// 3. The `.ytd` sharing the model's basename.
-/// 4. Every other `.ytd` in the model's folder.
+/// 3. The **parent TXD chain** above that dictionary (and above the model's
+///    own stem): `CMapParentTxds` child -> parent, nearest first. This is
+///    where terrain layer textures live — in other maps' `.ytd`s, reachable
+///    only by walking up. See `cw_core::meta::parent_txds`.
+/// 4. The `.ytd` sharing the model's basename.
+/// 5. Every other `.ytd` in the model's folder.
 ///
-/// Step 4 was the whole chain, and it is brutal: a folder holds 28.8
+/// Step 5 was the whole chain, and it is brutal: a folder holds 28.8
 /// dictionaries for the average model and 332 for the worst in a sample of
 /// 400, and each one is an extract plus an inflate plus a full parse. That
 /// worst folder is 1 GB and 3.2 seconds, to draw one model.
 ///
 /// Step 2 is what the game itself does, and it answers outright for 158,574 of
-/// the install's 159,375 archetypes. Step 4 stays as the last resort because a
+/// the install's 159,375 archetypes. Step 3 is the game again
+/// (`TryFindTextureInParent`): a dictionary that does not hold a texture
+/// defers to its parent, recursively. Step 5 stays as the last resort because a
 /// modded or hand-built archetype may name nothing, and a model with no pixels
 /// renders flat grey.
 pub(crate) fn resolve_textures(
@@ -719,29 +725,63 @@ where
         // The archetype's own dictionary. A model file's stem *is* the asset
         // name the archetype is keyed by, so this needs nothing the caller did
         // not already have.
-        let named = archetypes
-            .and_then(|indexes| indexes.all.get(&cw_core::utils::gen_hash(basename)))
-            .filter(|archetype| archetype.texture_dictionary != 0)
-            .and_then(|archetype| manager.ytd_by_hash().get(&archetype.texture_dictionary))
+        let archetype =
+            archetypes.and_then(|indexes| indexes.all.get(&cw_core::utils::gen_hash(basename)));
+        let named_hash = archetype.map(|a| a.texture_dictionary).filter(|&h| h != 0);
+        let named = named_hash
+            .and_then(|h| manager.ytd_by_hash().get(&h))
             .map(String::as_str);
 
-        let sibling = format!("{folder}\\{basename}.ytd");
-        let mut paths: Vec<&str> = manager
-            .ytds()
-            .get(folder)
-            .map(|paths| paths.iter().map(String::as_str).collect())
-            .unwrap_or_default();
-        // The archetype's dictionary need not sit in the model's folder, so it
-        // is prepended rather than sorted to the front.
-        if let Some(named) = named {
-            paths.retain(|p| *p != named);
-            paths.insert(0, named);
-            paths[1..].sort_by_key(|p| *p != sibling.as_str());
-        } else {
-            paths.sort_by_key(|p| *p != sibling.as_str());
+        // The parent chain above the archetype's dictionary, then above the
+        // model's own stem when there is no archetype dictionary (a terrain
+        // layer is often bound by a drawable whose archetype names some other
+        // TXD, or none). Seeds are dictionary hashes; the lookup table turns
+        // each parent into its file. Cycle-safe in `parent_txd_chain`.
+        let mut chain_paths: Vec<&str> = Vec::new();
+        if let Some(indexes) = archetypes {
+            if !indexes.parent_txds.is_empty() {
+                let mut seeds: Vec<u32> = Vec::new();
+                if let Some(h) = named_hash {
+                    seeds.push(h);
+                }
+                seeds.push(cw_core::utils::gen_hash(&basename.to_lowercase()));
+                let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+                for seed in seeds {
+                    for parent in cw_core::meta::parent_txd_chain(seed, &indexes.parent_txds) {
+                        if seen.insert(parent) {
+                            if let Some(path) =
+                                manager.ytd_by_hash().get(&parent).map(String::as_str)
+                            {
+                                chain_paths.push(path);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        for ytd_path in paths {
+        let sibling = format!("{folder}\\{basename}.ytd");
+        let mut folder_paths: Vec<String> = manager.ytds().get(folder).cloned().unwrap_or_default();
+        folder_paths.sort_by_key(|p| *p != sibling);
+        // Named first (it need not sit in the model's folder), then the parent
+        // chain, then what is left of the folder with the sibling ahead of it.
+        let mut paths: Vec<String> = Vec::new();
+        let push_path = |path: &str, paths: &mut Vec<String>| {
+            if !paths.iter().any(|p| p == path) {
+                paths.push(path.to_string());
+            }
+        };
+        if let Some(named) = named {
+            push_path(named, &mut paths);
+        }
+        for path in &chain_paths {
+            push_path(path, &mut paths);
+        }
+        for path in &folder_paths {
+            push_path(path, &mut paths);
+        }
+
+        for ytd_path in &paths {
             let Some(reference) = manager.find(ytd_path) else {
                 continue;
             };

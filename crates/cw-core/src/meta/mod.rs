@@ -24,13 +24,22 @@
 //! game falls through as a generic tree, which is what [`tree`] produces here
 //! for all of them. Nothing about that is lossy — a PSO and an RSC meta both
 //! carry the schema needed to read them — but it does mean no scenario editing.
+//! The exception is [`parent_txds`]: `CMapParentTxds` is read typed there,
+//! because the parent TXD chain is what reaches terrain layer textures that
+//! live in other maps' dictionaries.
 
+pub mod parent_txds;
 pub mod pso;
 pub mod rbf;
 pub mod rsc;
 pub mod tree;
 pub mod typed;
 
+pub use parent_txds::{
+    chain as parent_txd_chain, index_parent_txds, is_parent_txds_entry, normalize_txd_name,
+    parent_txds_from_meta_file, parent_txds_from_rbf, parent_txds_from_tree, parent_txds_from_xml,
+    ParentTxds,
+};
 pub use pso::PsoFile;
 pub use rbf::RbfStructure;
 pub use rsc::Meta;
