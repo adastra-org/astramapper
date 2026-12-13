@@ -38,6 +38,17 @@
 //! | 9 | `lodDist` | `f32` |
 //! | 10 | `children` | `u32` |
 //!
+//! # The archetype class
+//!
+//! Which load phase an archetype belongs to — decal, vegetation, or "the data
+//! says nothing" — is decided from the `.ytyp` archetype record (flags, asset
+//! type, bounding box; see `cw_core::filetypes::class`). It rides in the
+//! metadata as `nameClasses`, one `u8` per row of the name table, rather than as
+//! a twelfth column: the class is a function of the archetype, so a street of
+//! one prop pays for it once, and the section order stays untouched. A map read
+//! without the archetype index (tests, `encode`) writes class 0 everywhere, and
+//! the frontend falls back to the name tokens.
+//!
 //! # Two string tables, not two string columns
 //!
 //! `name` and `lodLevel` are the only strings, and both repeat heavily — a
@@ -51,8 +62,9 @@
 //! silently acquiring a neighbour's archetype hash is not a failure anyone
 //! would catch by looking. Two names that hash differently get two rows.
 
-use cw_core::wire::{Envelope, Kind};
-use serde::Serialize;
+use cw_core::filetypes::{classify_archetype, ArchetypeInfo};
+use cw_core::wire::{Envelope, EnvelopeView, Kind};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::world::{WorldEntity, WorldMap};
@@ -77,6 +89,9 @@ struct Meta<'a> {
     names: Vec<&'a str>,
     /// Each name's archetype hash, parallel to `names`.
     name_hashes: Vec<u32>,
+    /// Each name's archetype class (`ArchetypeClass` as a `u8`, 0 = none),
+    /// parallel to `names`.
+    name_classes: Vec<u8>,
     /// Distinct LOD level labels, indexed by the `lodLevel` column.
     lod_levels: Vec<&'a str>,
 }
@@ -89,10 +104,20 @@ struct Meta<'a> {
 /// than assumed — a wrapped index would put every entity in the wrong band with
 /// nothing to show for it.
 pub fn encode(map: &WorldMap) -> Result<Vec<u8>, String> {
+    encode_with(map, None)
+}
+
+/// [`encode`] with the archetype index the classes are read from. `None`, or a
+/// hash the index does not know, writes class 0 and leaves the name to decide.
+pub fn encode_with(
+    map: &WorldMap,
+    archetypes: Option<&HashMap<u32, ArchetypeInfo>>,
+) -> Result<Vec<u8>, String> {
     let count = map.entities.len();
 
     let mut names: Vec<&str> = Vec::new();
     let mut name_hashes: Vec<u32> = Vec::new();
+    let mut name_classes: Vec<u8> = Vec::new();
     let mut name_index: HashMap<(&str, u32), u32> = HashMap::new();
     let mut lod_levels: Vec<&str> = Vec::new();
     let mut lod_index: HashMap<&str, u16> = HashMap::new();
@@ -133,6 +158,11 @@ pub fn encode(map: &WorldMap) -> Result<Vec<u8>, String> {
                 let slot = names.len() as u32;
                 names.push(name.as_str());
                 name_hashes.push(*name_hash);
+                name_classes.push(
+                    archetypes
+                        .and_then(|index| index.get(name_hash))
+                        .map_or(0, |info| classify_archetype(info) as u8),
+                );
                 name_index.insert(key, slot);
                 slot
             }
@@ -180,6 +210,7 @@ pub fn encode(map: &WorldMap) -> Result<Vec<u8>, String> {
         count,
         names,
         name_hashes,
+        name_classes,
         lod_levels,
     };
     let meta = serde_json::to_string(&meta)
@@ -202,10 +233,187 @@ pub fn encode(map: &WorldMap) -> Result<Vec<u8>, String> {
     Ok(envelope.finish(Kind::Placements, &meta))
 }
 
+/// The metadata [`encode`] writes, read back.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MetaIn {
+    path: String,
+    name: String,
+    entity_count: usize,
+    extents_min: [f32; 3],
+    extents_max: [f32; 3],
+    count: usize,
+    names: Vec<String>,
+    name_hashes: Vec<u32>,
+    /// Absent in an envelope written before archetype classes: all none.
+    #[serde(default)]
+    name_classes: Vec<u8>,
+    lod_levels: Vec<String>,
+}
+
+/// A map's placements read back out of an envelope, column by column.
+///
+/// The backend's cell index is built from the same envelopes the cache holds,
+/// so a map is flattened once, by [`encode`], and every consumer reads what that
+/// wrote. Nothing here is an object per placement.
+#[derive(Debug, Default)]
+pub struct DecodedMap {
+    pub path: String,
+    pub name: String,
+    pub entity_count: usize,
+    pub extents_min: [f32; 3],
+    pub extents_max: [f32; 3],
+    /// Distinct archetype names, indexed by `name_slot`.
+    pub names: Vec<String>,
+    pub name_hashes: Vec<u32>,
+    /// Per name slot, an archetype class as in `cw-core`'s `ArchetypeClass`.
+    pub name_classes: Vec<u8>,
+    pub lod_levels: Vec<String>,
+    pub index: Vec<u32>,
+    pub name_slot: Vec<u32>,
+    pub flags: Vec<u8>,
+    pub position: Vec<[f32; 3]>,
+    pub rotation: Vec<[f32; 4]>,
+    pub scale_xy: Vec<f32>,
+    pub scale_z: Vec<f32>,
+    pub parent: Vec<i32>,
+    pub lod_slot: Vec<u16>,
+    pub lod_dist: Vec<f32>,
+    pub children: Vec<u32>,
+}
+
+impl DecodedMap {
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+}
+
+fn floats<const N: usize>(bytes: &[u8]) -> Vec<[f32; N]> {
+    bytes
+        .chunks_exact(4 * N)
+        .map(|row| {
+            let mut out = [0.0f32; N];
+            for (value, c) in out.iter_mut().zip(row.chunks_exact(4)) {
+                *value = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+            out
+        })
+        .collect()
+}
+
+fn le_u32(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn le_f32(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// Read an envelope [`encode`] wrote. Refuses one of another kind, and one whose
+/// columns do not all hold `count` elements, because a short column would put
+/// the wrong value on every placement after it.
+pub fn decode(bytes: &[u8]) -> Result<DecodedMap, String> {
+    let view = EnvelopeView::read(bytes).map_err(|e| format!("not a placement envelope: {e}"))?;
+    if view.kind != Kind::Placements {
+        return Err(format!("expected placements, found {:?}", view.kind));
+    }
+    let meta: MetaIn = serde_json::from_str(view.meta)
+        .map_err(|e| format!("could not read the placement metadata: {e}"))?;
+    if view.section_count() != SECTIONS {
+        return Err(format!(
+            "expected {SECTIONS} columns, found {}",
+            view.section_count()
+        ));
+    }
+    let section = |i: usize| view.section(i).unwrap_or(&[]);
+
+    let decoded = DecodedMap {
+        index: le_u32(section(0)),
+        name_slot: le_u32(section(1)),
+        flags: section(2).to_vec(),
+        position: floats::<3>(section(3)),
+        rotation: floats::<4>(section(4)),
+        scale_xy: le_f32(section(5)),
+        scale_z: le_f32(section(6)),
+        parent: section(7)
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+        lod_slot: section(8)
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect(),
+        lod_dist: le_f32(section(9)),
+        children: le_u32(section(10)),
+        path: meta.path,
+        name: meta.name,
+        entity_count: meta.entity_count,
+        extents_min: meta.extents_min,
+        extents_max: meta.extents_max,
+        names: meta.names,
+        name_hashes: meta.name_hashes,
+        name_classes: meta.name_classes,
+        lod_levels: meta.lod_levels,
+    };
+
+    let count = meta.count;
+    let lengths = [
+        decoded.index.len(),
+        decoded.name_slot.len(),
+        decoded.flags.len(),
+        decoded.position.len(),
+        decoded.rotation.len(),
+        decoded.scale_xy.len(),
+        decoded.scale_z.len(),
+        decoded.parent.len(),
+        decoded.lod_slot.len(),
+        decoded.lod_dist.len(),
+        decoded.children.len(),
+    ];
+    if let Some(bad) = lengths.iter().position(|&len| len != count) {
+        return Err(format!(
+            "column {bad} holds {} elements, the metadata says {count}",
+            lengths[bad]
+        ));
+    }
+    Ok(decoded)
+}
+
+/// How many columns a placements envelope has.
+const SECTIONS: usize = 11;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cw_core::filetypes::class::{FLAG_DONT_CAST_SHADOWS, FLAG_DOUBLE_SIDED};
+    use cw_core::meta::typed::AssetType;
     use cw_core::wire::EnvelopeView;
+
+    fn archetype(flags: u32, extent: [f32; 3]) -> ArchetypeInfo {
+        ArchetypeInfo {
+            name: 0,
+            asset_name: 0,
+            asset_type: AssetType::AssetDrawable,
+            drawable_dictionary: 0,
+            texture_dictionary: 0,
+            physics_dictionary: 0,
+            bb_min: [0.0; 3],
+            bb_max: extent,
+            lod_dist: 100.0,
+            flags,
+            is_mlo: false,
+        }
+    }
 
     fn entity(index: usize, name: &str, hash: u32, lod: &str) -> WorldEntity {
         WorldEntity {
@@ -368,5 +576,99 @@ mod tests {
             .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         assert_eq!(parents, vec![-1, 4]);
+    }
+
+    #[test]
+    fn decode_reads_back_what_encode_wrote() {
+        let mut second = entity(1, "prop_b", 2, "LOD");
+        second.position = [-4.5, 9.25, 100.0];
+        second.rotation = [0.5, -0.5, 0.5, -0.5];
+        second.scale_xy = 2.0;
+        second.scale_z = 3.0;
+        second.parent_index = 4;
+        second.from_mlo = true;
+        second.lod_dist = 250.0;
+        second.children = 7;
+        let bytes = encode(&map(vec![entity(0, "prop_a", 1, "HD"), second])).expect("encode");
+        let back = decode(&bytes).expect("decode");
+
+        assert_eq!(back.path, r"x64a.rpf\a.ymap");
+        assert_eq!(back.len(), 2);
+        assert_eq!(back.names, vec!["prop_a", "prop_b"]);
+        assert_eq!(back.name_hashes, vec![1, 2]);
+        assert_eq!(back.lod_levels, vec!["HD", "LOD"]);
+        assert_eq!(back.index, vec![0, 1]);
+        assert_eq!(back.name_slot, vec![0, 1]);
+        assert_eq!(back.flags, vec![0, 0b10]);
+        assert_eq!(back.position[1], [-4.5, 9.25, 100.0]);
+        assert_eq!(back.rotation[1], [0.5, -0.5, 0.5, -0.5]);
+        assert_eq!(back.scale_xy, vec![1.0, 2.0]);
+        assert_eq!(back.scale_z, vec![1.0, 3.0]);
+        assert_eq!(back.parent, vec![-1, 4]);
+        assert_eq!(back.lod_slot, vec![0, 1]);
+        assert_eq!(back.lod_dist, vec![100.0, 250.0]);
+        assert_eq!(back.children, vec![0, 7]);
+        assert_eq!(back.extents_min, [-1.0, -2.0, -3.0]);
+    }
+
+    #[test]
+    fn decode_reads_an_empty_map_and_refuses_the_wrong_kind() {
+        let back = decode(&encode(&map(vec![])).expect("encode")).expect("decode");
+        assert!(back.is_empty());
+
+        let other = Envelope::new().finish(Kind::Model, "{}");
+        assert!(decode(&other).is_err());
+        assert!(decode(b"not an envelope").is_err());
+    }
+
+    #[test]
+    fn each_name_row_carries_the_class_the_archetype_index_decides() {
+        let index: HashMap<u32, ArchetypeInfo> = HashMap::from([
+            (1, archetype(FLAG_DOUBLE_SIDED, [2.0; 3])),
+            (3, archetype(FLAG_DONT_CAST_SHADOWS, [6.0, 9.0, 0.01])),
+            (4, archetype(0, [6.0, 9.0, 4.0])),
+        ]);
+        let bytes = encode_with(
+            &map(vec![
+                entity(0, "prop_bush", 1, "HD"),
+                entity(1, "prop_unindexed", 2, "HD"),
+                entity(2, "ap1_puddle", 3, "HD"),
+                entity(3, "prop_bush", 1, "HD"),
+                entity(4, "prop_wall", 4, "HD"),
+            ]),
+            Some(&index),
+        )
+        .expect("encode");
+        let meta = meta_of(&bytes);
+
+        // Parallel to `names`: vegetation, none (not indexed), decal, none.
+        assert_eq!(
+            meta["names"],
+            serde_json::json!(["prop_bush", "prop_unindexed", "ap1_puddle", "prop_wall"])
+        );
+        assert_eq!(meta["nameClasses"], serde_json::json!([2, 0, 1, 0]));
+    }
+
+    #[test]
+    fn without_an_index_every_class_is_none_and_the_name_decides() {
+        let bytes = encode(&map(vec![
+            entity(0, "prop_a", 1, "HD"),
+            entity(1, "prop_b", 2, "HD"),
+        ]))
+        .expect("encode");
+        assert_eq!(meta_of(&bytes)["nameClasses"], serde_json::json!([0, 0]));
+    }
+
+    /// The class lives in the metadata, not in a column: the section order is the
+    /// contract with `src/lib/world/placements.ts` and must not move.
+    #[test]
+    fn the_class_does_not_add_a_section() {
+        let index: HashMap<u32, ArchetypeInfo> =
+            HashMap::from([(1, archetype(FLAG_DOUBLE_SIDED, [2.0; 3]))]);
+        let bytes = encode_with(&map(vec![entity(0, "a", 1, "HD")]), Some(&index)).expect("encode");
+        assert_eq!(
+            EnvelopeView::read(&bytes).expect("read").section_count(),
+            11
+        );
     }
 }

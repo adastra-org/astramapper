@@ -227,6 +227,36 @@ green channel, which is the standard DirectX-to-OpenGL normal-map conversion.
 Neither is a format change, which is why they live in the viewer and not in
 `cw-core`.
 
+**Terrain blends four layers by vertex data** (v0.3.9, read from
+`CodeWalker.Shaders/TerrainPS.hlsl` and `TerrainShader.cs`). The ground shaders
+(`terrain_cb_w_4lyr*`) bind their colour in `TextureSampler_layer0` to `3`
+(`3576369631`, `606121937`, `831736502`, `2025281789`), not in `DiffuseSampler`,
+and an optional `lookupSampler` (`2295086480`) the `_cm` variants use as a blend
+mask. All four layers are sampled with `TEXCOORD0`; the mask with `TEXCOORD1`.
+The weight is `w = mask ? mix(mask, COLOUR1, COLOUR0.a) : COLOUR1`, then
+`mix(mix(l0, l1, w.b), mix(l2, l3, w.b), w.g)`. The vertex layouts the
+reference lists for them (`PNCCT`, `PNCCTT`, `PNCCTX`, `PNCCTTX`, `PNCTTX`...)
+all carry `COLOUR0` and `COLOUR1`, which is why the decode needed both, not
+only `COLOUR0`. `MeshPart` carries them for a part that binds any layer
+(`layers`, `mask`, `colours` as 8 bytes a vertex, `uvs1`); other parts are
+unchanged. Not read: the layer normal maps (`BumpSampler_layer0..3`), specular,
+the `pxm` parallax and the `tnt` tint of the golf variants. Open: the reference
+comments `vc1 = m; //needs work!` for the `_cm` variants and "perhaps another
+sampling of the mask is needed" for the others; this port follows the formula
+as written.
+
+**Open question: layer textures outside the model's own chain.** Of the layers
+`ch1_05_land5` binds, about half (`cs_rsn_tf_mntscrubs002`,
+`cs_rsn_sl_lushgrassrock3`, `dh_ch02_rockface_03/04`, `cs_rsd_ah_roadcut_01a`...)
+are not in the drawable's embedded dictionary, nor in the archetype's
+`textureDictionary`, nor in the model's folder; they sit in other maps' `.ytd`s
+(214 dictionaries hold the five hashes checked). The game gets them through the
+parent TXD chain (`CMapParentTxds` in the maps' `_manifest.ymf`, child ->
+parent dictionary), which `cw-core` does not read (only the generic tree). Until
+it does, a layer that does not resolve is blended as flat grey, which is the
+pale patches left on lowland ground. Tracked in issue #32. Next step: a typed `CMapParentTxds` reader
+and the parent walk in `resolve_textures_with`.
+
 ### Notes on the resource layer
 
 **Two segments, no relocation pass.** A resource payload is a system half and a
@@ -474,6 +504,50 @@ Planned order: `YndFile`, then the rest. `YmapFile` and `YtypFile` are metadata
 containers, so they already open in the Explorer as trees; what these readers
 add is the typed model above the tree.
 
+### Notes on YMAP entity transforms
+
+Source: `YmapEntityDef` in `YmapFile.cs` (the three constructors), `MloInstanceData`,
+and `Quaternion.Multiply(Vector3)` in `Utils/Quaternions.cs`. Checked in v0.3.6
+after many structures were seen misplaced in the world view.
+
+**A `CEntityDef` stores the inverse of the orientation it draws with.**
+`Orientation = Quaternion.Invert(rotation)` unless the rotation is the identity.
+For a unit quaternion that is the conjugate, `(x, y, z, w) -> (-x, -y, -z, w)`:
+the same turn the other way round. Drawing the stored value as is mirrors every
+yaw, so a building turned 30 degrees sits at -30, and one turned 90 degrees
+looks right only if it is symmetric. Positions were never wrong, which is why
+this read as "some structures are off".
+
+**An MLO instance (`CMloInstanceDef`) stores its orientation as is.** Its
+constructor has the `Invert` commented out. The instance's `Position` and
+`Orientation` are used directly.
+
+**An interior entity composes the two.** For an entity of an MLO archetype
+(`MCEntityDef`): `Position = inst.Position + inst.Orientation * local.position`,
+`Orientation = inst.Orientation * Invert(local.rotation)`. Position composes with
+the instance's orientation as stored; only the entity's own quaternion is
+inverted. `cw_core::filetypes::mlo::expand_mlo_entities` and
+`invert_orientation` do this; `Entity::orientation()` in `ymap.rs` picks the
+rule for a map's own entities. `WorldEntity.rotation`, the placements envelope
+and everything in the app downstream of it carry the **drawn** orientation, so
+three.js gets it unchanged; `PLACEMENTS_FORMAT` was bumped to 3 so cached maps
+are rebuilt. The Explorer's `MapViewer` still lists the raw stored values, which
+is what the file says. In-app edits (`TransformEdit`) hold the drawn orientation
+too; a future `.ymap` writer has to invert it back.
+
+**Scale is `Vector3(scaleXY, scaleXY, scaleZ)` in game axes.** The matrix is
+composed inside the world group, whose `-PI / 2` turn about X is applied after,
+so the placement scale is `[scaleXY, scaleXY, scaleZ]`, not the `[scaleXY,
+scaleZ, scaleXY]` the first version used. Invisible while the two are equal
+(almost always), wrong for the entities that differ.
+
+**Not applied by the reference, so not applied here:** an MLO instance's scale
+on its interior; any archetype pivot or bounding-box offset (the box is only
+used for culling and bounds); `mapExtents` and the content flags (they decide
+what streams, never where a model sits); the parent entity's transform on a
+LOD child (parent/child links only choose which LOD is drawn; each entity has
+an absolute position).
+
 ### Notes on GXT2
 
 **GXT2 is the first file type to round-trip, so it is `done`.** Unlike the
@@ -534,6 +608,32 @@ Approximations already in the tree, before the shader work proper:
 | BC5/ATI2 normal maps | Blue is left at zero rather than reconstructed as `sqrt(1 - x² - y²)`. The PNG path did the same, so this is not a regression, but it is wrong and belongs in the uber-shader. None appeared in a 510-texture sample of placed city geometry (93.3% BC1, 6.5% BC3). |
 | BC4/ATI1 | Decoded into red with green and blue at zero, following the reference. |
 | Normal map handedness | Corrected with a negative `normalScale.y` in the shader rather than by inverting the green channel on the CPU, which is not possible without decoding the blocks. |
+| Terrain | Four layers blended by `COLOUR0` / `COLOUR1` / `TEXCOORD1` as in `TerrainPS.hlsl`, lit by the standard material. No layer normal maps, specular, parallax or tint. |
+
+### Shaders: cutout, proxies and the render bucket (v0.3.8)
+
+`ShaderFx.name` is the *base* name and several `.sps` files share it. Surveyed
+over every 6th model file of the base game (24,684 files,
+`cargo run --release -p cw-core --example shader_buckets -- 6`): the part
+carries `ShaderFx.file_name` (hash of `<name>.sps`) and `render_bucket`.
+
+- `normal` with file `normal_cutout.sps` and `default` with `cutout.sps` appear in
+  the same tree as the opaque `normal` / `default`; only the file tells them apart.
+  Tree LODs also carry `trees_shadow_proxy` (a solid hull) and `cpv_only`.
+- Render bucket in stock files: 0 solid, 1 alpha (glass, cable, `*_alpha`), 2 decal,
+  3 cutout, 6 water. Bucket 3 holds 4,916 shaders over 32 files, every one a cutout
+  family (`cutout*`, `normal_*cutout*`, `trees*`, `trees_lod`, `trees_lod2`,
+  `grass_fur*`, `cloth_*cutout`, `vehicle_cutout`, `*screendooralpha`). The World
+  view alpha tests a part when its file is in the reference's `CutoutBatches` list
+  or its bucket is 3.
+- The reference does not draw `trees_shadow_proxy`, `cpv_only`, `decal_shadow_only`
+  (`ShaderManager.cs`: "currently don't draw"). Neither does the World view now.
+- Alpha test: `BasicPS.hlsl` discards `a <= 0.33` for every non-decal part; the
+  World view applies it to cutout parts only (`ALPHA_TEST_REF`), leaving opaque
+  parts whose diffuse alpha is a spec or mask channel untouched.
+
+Open (`TODO(port)`): `trees_lod2` billboards use `TreesLodShader` and its
+`AlphaTest` vector in the reference; here they take the plain 0.33.
 
 ## Open questions
 

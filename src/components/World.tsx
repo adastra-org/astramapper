@@ -21,12 +21,28 @@ import {
   PanelLeftOpen,
 } from "lucide-react";
 import { formatHash } from "../lib/format";
+import { registerCamera } from "../lib/debugBridge";
+import { RefCache } from "../lib/world/refCache";
 import * as perf from "../lib/perf";
 
 import { reportGpuCaps } from "../lib/gpu";
+import { worldIndexBuild, worldIndexCells } from "../lib/world/cellApi";
+import { adaptiveGridOf, gridBounds, type CellGrid, type DecodedBatch } from "../lib/world/cellData";
+import { travelHeading, type Heading } from "../lib/world/cellPlan";
+import { CellStreamer } from "../lib/world/cellStreamer";
+import {
+  grownReach,
+  terrainBudget,
+  trimTerrain,
+  type GroundPiece,
+} from "../lib/world/terrainBudget";
+import { applyTerrainBlend, setTerrainAttributes } from "../lib/world/terrainMaterial";
+import { clusterRows } from "../lib/world/clusters";
 import { columnsFromPlaced, type PlacementColumns } from "../lib/world/columns";
 import { createGeometryStore } from "../lib/world/geometryStore";
 import { QueueDropped, RequestQueue } from "../lib/world/requestQueue";
+import { ALPHA_TEST_REF, partDraw } from "../lib/world/shaderClass";
+import { throttleSubscribe } from "../lib/world/throttle";
 import {
   createPlacementIndex,
   type PlacementIndex,
@@ -34,6 +50,9 @@ import {
 import { preloadableCount, preloadTargets } from "../lib/world/preload";
 import { BakePanel } from "./world/BakePanel";
 import { HexView } from "./world/HexView";
+import { CellPanel } from "./world/CellPanel";
+import { ClusterPanel } from "./world/ClusterPanel";
+import { InstancedModels } from "./world/instancedModels";
 import { PlacedList } from "./world/PlacedList";
 import {
   DEFAULT_HEX_SETTINGS,
@@ -62,6 +81,7 @@ import {
   serializeProject,
   candidateRank,
   stillStreamWanted,
+  isBudgetedGround,
   streamRank,
   streamingDecision,
   STREAM_VIEW_COS_HALF_ANGLE,
@@ -69,7 +89,6 @@ import {
   worldDlcYmaps,
   worldMap,
   worldMapFile,
-  worldMapsInGroup,
   worldStatus,
   systemMemory,
   worldToGta,
@@ -128,6 +147,51 @@ const modelCache = new ModelCache<WorldModel>();
 let modelBudget = FALLBACK_MODEL_BUDGET;
 /** How often the budget is recomputed from available memory. */
 const MODEL_BUDGET_REFRESH_MS = 10_000;
+/**
+ * The backend index's partition and the cells held around the camera, outside
+ * the component for the reason the caches above are: re-entering World keeps
+ * the cells it had instead of rebuilding the index and fetching them again.
+ */
+let baseGrid: CellGrid | null = null;
+/** Where a failed cell fetch is reported; set by the mounted component. */
+let reportCellError: (cause: unknown) => void = () => {};
+/** Whether a placement is still held by some cell, so a model that arrives for
+ *  one that was evicted meanwhile is dropped rather than left orphaned. */
+let placementHeld: (mapKey: string, entityIndex: number) => boolean = () => true;
+
+/** Names whose model the frontend holds, or knows does not exist. */
+function knownNames(): string[] {
+  const names: string[] = [];
+  for (const [name, path] of assetCache) {
+    if (path === null || modelCache.has(path)) names.push(name);
+  }
+  return names;
+}
+
+/** A cell batch arrived: the models and names ride into the same caches the
+ *  per-entity path fills, so the loader finds them already there. */
+function applyCellBatch(batch: DecodedBatch): void {
+  let anchor: [number, number, number] | null = null;
+  for (const cell of batch.cells) {
+    const part = cell.parts[0];
+    if (part && part.columns.length > 0) {
+      anchor = [part.columns.x(0), part.columns.y(0), part.columns.z(0)];
+      break;
+    }
+  }
+  for (const asset of batch.assets) assetCache.set(asset.name, asset.path);
+  for (const [path, model] of batch.models) modelCache.set(path, model, anchor);
+  perf.gauge("cell batch models", batch.models.size);
+  perf.gauge("cell batch (MB)", Math.round(batch.bytes / 1048576));
+}
+
+const cellStreamer = new CellStreamer({
+  fetch: worldIndexCells,
+  known: knownNames,
+  onBatch: applyCellBatch,
+  onError: (cause) => reportCellError(cause),
+});
+
 /** Model reads already on their way, by path, so two entities sharing a model
  *  that are both out at once share one `world_model` call. */
 const modelInFlight = new Map<string, Promise<WorldModel>>();
@@ -163,6 +227,14 @@ const modelQueue = new RequestQueue<QueuedEntity>(MODEL_REQUEST_LIMIT, (state) =
  * and preloading does not.
  */
 const geometryStore = createGeometryStore();
+/**
+ * How often the World sidebar follows the stores, at most. A change re-renders
+ * all of it, and the stores change every few frames while the camera moves.
+ */
+const SIDEBAR_FOLLOW_MS = 250;
+const NO_GEOMETRY: readonly GeometryLoad[] = [];
+const subscribeCellsSlowly = throttleSubscribe(cellStreamer.subscribe, SIDEBAR_FOLLOW_MS);
+const subscribeGeometrySlowly = throttleSubscribe(geometryStore.subscribe, SIDEBAR_FOLLOW_MS);
 /** The mounted game folder, so the session caches drop when it changes. */
 let lastFolder: string | null = null;
 
@@ -202,6 +274,11 @@ export function World(): React.JSX.Element {
   const [checkedGroups, setCheckedGroups] = useState<ReadonlySet<string>>(new Set());
   const [pages, setPages] = useState<Readonly<Record<string, YmapListingPage>>>({});
   const [placed, setPlaced] = useState<readonly WorldMap[]>([]);
+  /** The backend index's partition of the base game, once built. */
+  const [grid, setGrid] = useState<CellGrid | null>(baseGrid);
+  // Re-render when the held cells change, at the sidebar's pace (`throttle.ts`).
+  useSyncExternalStore(subscribeCellsSlowly, cellStreamer.getVersion);
+  const cellEntries = cellStreamer.entries();
   const [busy, setBusy] = useState(false);
   /** A load with a known count, for the progress bar. */
   const [progress, setProgress] = useState<{
@@ -213,8 +290,10 @@ export function World(): React.JSX.Element {
   // Entities whose real geometry is loaded, streamed or preloaded. The version
   // this returns is only a change signal — the array itself comes from the
   // store's own cache, so its identity holds until something actually loads.
-  useSyncExternalStore(geometryStore.subscribe, geometryStore.getVersion);
-  const geometry = geometryStore.all();
+  // World only shows counts of it, so it follows at the sidebar's pace; the
+  // canvas, which has to build what arrives, subscribes on its own.
+  useSyncExternalStore(subscribeGeometrySlowly, geometryStore.getVersion);
+  const geometryCount = geometryStore.size();
   const [streaming, setStreaming] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [hexView, setHexView] = useState(false);
@@ -236,12 +315,17 @@ export function World(): React.JSX.Element {
   // caches are module-level so they survive a tab switch: re-entering World
   // re-streams without re-resolving names or re-decoding geometry.
   const pending = useRef(new Set<string>());
+  /** Where the camera was at the last streaming pass, and which way it went. */
+  const lastCamera = useRef<[number, number] | null>(null);
+  const lastHeading = useRef<Heading | null>(null);
+  /** How far out the ground is asked for: its byte budget decides (`terrainBudget.ts`). */
+  const terrainReach = useRef(Infinity);
   /** The camera's world position, written by the canvas every frame. */
   /** Where the camera is and which way it faces, written by the canvas each
    *  frame. The streamer reads both: the position bounds what is a candidate,
    *  the direction decides which candidates the batch takes first. */
   const cameraRef = useRef<CameraPose>({ position: null, forward: null });
-  /** Base maps are loaded once per mount, not every time status re-resolves. */
+  /** The base index is built once per mount, not every time status re-resolves. */
   const autoLoadedBase = useRef(false);
 
   useEffect(() => {
@@ -255,6 +339,9 @@ export function World(): React.JSX.Element {
           modelCache.clear();
           geometryStore.clear();
           clearWorldCaches();
+          baseGrid = null;
+          cellStreamer.setGrid(null);
+          setGrid(null);
         }
         modelTierReady = openModelTier(loaded.gameOpen ? loaded.installStamp : null).catch(
           () => undefined,
@@ -308,43 +395,28 @@ export function World(): React.JSX.Element {
     }
   }, []);
 
-  /** Load every base-game map, the world the install ships. Runs once per
-   *  mount so the world is never an empty grid; the reads are batched and the
-   *  canvas rebuilds once, not per map. */
-  const loadBaseMaps = useCallback(async () => {
+  /** Index the base game, the world the install ships, in the backend. Runs
+   *  once per mount so the world is never an empty grid. Nothing but the
+   *  partition comes back: the placements stay in Rust and arrive a cell at a
+   *  time around the camera. */
+  const loadBaseIndex = useCallback(async () => {
+    if (baseGrid) {
+      setGrid(baseGrid);
+      cellStreamer.setGrid(baseGrid);
+      return;
+    }
     setBusy(true);
+    setProgress({ done: 0, total: 0, label: "Indexing base maps" });
     try {
-      const maps = await worldMapsInGroup("base");
-      const all: WorldMap[] = [];
-      setProgress({ done: 0, total: maps.length, label: "Loading base maps" });
-      // Chunks bound concurrency so hundreds of parses do not all start at
-      // once; the single `setPlaced` below means the canvas rebuilds once.
-      for (let i = 0; i < maps.length; i += LOAD_BATCH) {
-        const chunk = maps.slice(i, i + LOAD_BATCH);
-        // oxlint-disable-next-line no-await-in-loop
-        const results = await Promise.allSettled(chunk.map((m) => worldMap(m.path)));
-        const done = results.filter((r) => r.status === "fulfilled").length;
-        for (const result of results) {
-          if (result.status === "fulfilled") all.push(result.value);
-        }
-        setProgress((current) =>
-          current ? { ...current, done: current.done + done } : current,
-        );
-      }
-      // Deduplicated through a set, not `next.some(...)`: the base group is
-      // 4,601 maps, and a linear scan per map is ten million path comparisons
-      // to add a list that is already distinct.
-      setPlaced((current) => {
-        const seen = new Set(current.map((m) => m.path));
-        const next = [...current];
-        for (const map of all) {
-          if (seen.has(map.path)) continue;
-          seen.add(map.path);
-          next.push(map);
-        }
-        return next;
-      });
-      setError(null);
+      const built = await worldIndexBuild("base");
+      baseGrid = built;
+      setGrid(built);
+      cellStreamer.setGrid(built);
+      setError(
+        built.failed > 0
+          ? `${built.failed} of ${built.maps + built.failed} base maps could not be read`
+          : null,
+      );
     } catch (cause) {
       setError(String(cause));
     } finally {
@@ -374,15 +446,32 @@ export function World(): React.JSX.Element {
     }
   }, []);
 
-  // A game folder is open: fill the world with the base game maps, so entering
-  // World is never an empty grid. Once per mount; the demo stays for no-folder.
+  // A game folder is open: index the base game, so entering World is never an
+  // empty grid. Once per mount; the demo stays for no-folder.
   useEffect(() => {
     if (!status?.gameOpen || autoLoadedBase.current) return;
     autoLoadedBase.current = true;
-    void loadBaseMaps();
-  }, [status?.gameOpen, loadBaseMaps]);
+    void loadBaseIndex();
+  }, [status?.gameOpen, loadBaseIndex]);
 
   const deselect = useCallback(() => setSelected(null), []);
+
+  /** Measured model bytes per zone cluster, kept for the session. */
+  const [zoneBytes, setZoneBytes] = useState<ReadonlyMap<string, number>>(new Map());
+  const measuredZone = useCallback(
+    (key: string, bytes: number) => setZoneBytes((now) => new Map(now).set(key, bytes)),
+    [],
+  );
+  const loadZone = useCallback((key: string) => {
+    cellStreamer.pin(key);
+  }, []);
+  const releaseZone = useCallback((key: string) => {
+    // The zone's cells leave now; their geometry goes with them.
+    const left = cellStreamer.unpin(key);
+    if (left.length > 0) {
+      geometryStore.removeMany(left.map((row) => keyFor(row.mapKey, row.entityIndex)));
+    }
+  }, []);
 
   const remove = useCallback((path: string) => {
     setPlaced((current) => current.filter((m) => m.path !== path));
@@ -454,7 +543,8 @@ export function World(): React.JSX.Element {
         },
         rank !== undefined,
       );
-      if (loaded) {
+      // The cell may have been evicted while the model was on its way.
+      if (loaded && placementHeld(mapKey, entity.index)) {
         modelCache.touch(loaded.modelPath, entity.position);
         geometryStore.add({ mapKey, entity, ...loaded });
       }
@@ -604,9 +694,18 @@ export function World(): React.JSX.Element {
     }));
   }, [demo, placed]);
 
+  /** Every map the scan sees: the cells held around the camera, and the maps
+   *  placed one by one. The canvas draws markers for the latter only. */
+  const allEntries = useMemo(
+    () => (cellEntries.length > 0 ? [...cellEntries, ...entries] : entries),
+    [cellEntries, entries],
+  );
+
   const totalPlaced = useMemo(
-    () => entries.reduce((sum, entry) => sum + entry.placements.length, 0),
-    [entries],
+    () =>
+      (grid?.placements ?? 0) +
+      entries.reduce((sum, entry) => sum + entry.placements.length, 0),
+    [grid, entries],
   );
 
   /**
@@ -615,9 +714,10 @@ export function World(): React.JSX.Element {
    * a streaming candidate. See `placementIndex.ts` for why the scans it
    * replaces could not stay: the ones below run per frame while a gizmo drags.
    */
-  const index = useMemo(() => createPlacementIndex(entries), [entries]);
+  const index = useMemo(() => createPlacementIndex(allEntries), [allEntries]);
+  placementHeld = (mapKey, entityIndex) => index.placement(mapKey, entityIndex) !== undefined;
 
-  const selectedPlacement: { entry: (typeof entries)[number]; placement: Placed } | null =
+  const selectedPlacement: { entry: (typeof allEntries)[number]; placement: Placed } | null =
     useMemo(() => {
       if (!selected) return null;
       const entry = index.entry(selected.mapKey);
@@ -633,14 +733,16 @@ export function World(): React.JSX.Element {
   // The scheduler's view of the placed maps: each one's declared streaming box
   // and its entities. The demo has no assets to stream, so it stays out.
   const regionEntries: readonly RegionEntry[] = useMemo(
-    () =>
-      placed.map((map) => ({
+    () => [
+      ...cellEntries,
+      ...placed.map((map) => ({
         key: map.path,
         extentsMin: map.extentsMin,
         extentsMax: map.extentsMax,
         placements: map.entities,
       })),
-    [placed],
+    ],
+    [cellEntries, placed],
   );
 
   // Two probes that say where a slow IPC call spends its time. `world_asset`
@@ -689,7 +791,18 @@ export function World(): React.JSX.Element {
     [regionEntries],
   );
 
-  const hexModel = useHexModel(regionEntries, geometry, hexSettings, hexView || hexScene);
+  const backendGrid = useMemo(() => (grid ? adaptiveGridOf(grid) : null), [grid]);
+  const frame = useMemo(() => (grid ? gridBounds(grid) : null), [grid]);
+  const hexOn = hexView || hexScene;
+  // The tally of what is loaded is only drawn with the hex view on, so the
+  // list is only read (and a change to it only recounted) then.
+  const hexModel = useHexModel(
+    regionEntries,
+    hexOn ? geometryStore.all() : NO_GEOMETRY,
+    hexSettings,
+    hexOn,
+    backendGrid,
+  );
   useEffect(() => {
     hexSource.current = hexScene ? (cam) => overlayCells(hexModel, cam) : null;
     return () => {
@@ -707,8 +820,30 @@ export function World(): React.JSX.Element {
     if (!streaming || !status?.gameOpen) return;
     const interval = window.setInterval(async () => {
       const cam = cameraRef.current.position;
-      if (!cam || regionEntries.length === 0) return;
+      if (!cam) return;
       const cameraGta = worldToGta(cam);
+      // Which cells to hold comes first: it decides what the scan below can see.
+      // Cells that left the working set take their geometry with them.
+      const look = cameraRef.current.forward;
+      const lookXY: Heading | null = look
+        ? [worldToGta(look)[0], worldToGta(look)[1]]
+        : null;
+      const here: [number, number] = [cameraGta[0], cameraGta[1]];
+      const heading = travelHeading(lastCamera.current, here, lookXY, lastHeading.current);
+      lastCamera.current = here;
+      lastHeading.current = heading;
+      const leftBehind = perf.measure("cell pass", () =>
+        cellStreamer.update(here[0], here[1], heading),
+      );
+      if (leftBehind.length > 0) {
+        geometryStore.removeMany(leftBehind.map((row) => keyFor(row.mapKey, row.entityIndex)));
+      }
+      const cells = cellStreamer.stats();
+      perf.gauge("cells held", cells.cells);
+      perf.gauge("cell placements held", cells.placements);
+      perf.gauge("cells pending", cells.pending);
+      perf.gauge("cell working set reach (m)", Math.round(cells.reach));
+      if (regionEntries.length === 0) return;
       const loadedKeys = new Set(
         geometryStore.all().map((g) => keyFor(g.mapKey, g.entity.index)),
       );
@@ -729,11 +864,16 @@ export function World(): React.JSX.Element {
       perf.measure("stream requeue", () =>
         modelQueue.reprioritize(({ data }) => {
           const entry = regionByKey.get(data.mapKey);
-          if (!entry || !stillStreamWanted(cameraGta, entry, data.entity)) return null;
+          if (
+            !entry ||
+            !stillStreamWanted(cameraGta, entry, data.entity, view, terrainReach.current)
+          ) {
+            return null;
+          }
           return streamRank(cameraGta, data.entity, view);
         }),
       );
-      const { load, unload } = perf.measure("stream pass", () =>
+      const decided = perf.measure("stream pass", () =>
         streamingDecision(
           cameraGta,
           regionEntries,
@@ -741,8 +881,11 @@ export function World(): React.JSX.Element {
           pending.current,
           STREAM_BATCH,
           view,
+          terrainReach.current,
         ),
       );
+      const { load } = decided;
+      let unload = decided.unload;
       // `load` is best-first. Once the queue is full a candidate only gets in by
       // beating the worst one waiting, so the first that cannot ends the pass.
       for (const candidate of load) {
@@ -756,6 +899,36 @@ export function World(): React.JSX.Element {
         }
         void loadEntity(candidate.mapKey, entity, rank);
       }
+      // The ground the shaders found keeps a byte budget: past it the farthest
+      // pieces go and the streamer stops asking for what lies beyond them. The
+      // pieces with a terrain token are exempt, as designed in #5.
+      const ground: GroundPiece[] = [];
+      for (const g of geometryStore.all()) {
+        if (!isBudgetedGround(g.entity.name, g.entity.archetypeClass)) continue;
+        const dx = g.entity.position[0] - cameraGta[0];
+        const dy = g.entity.position[1] - cameraGta[1];
+        const dz = g.entity.position[2] - cameraGta[2];
+        ground.push({
+          key: keyFor(g.mapKey, g.entity.index),
+          distance: Math.sqrt(dx * dx + dy * dy + dz * dz),
+          modelPath: g.modelPath,
+          bytes: g.model.byteLength,
+        });
+      }
+      const groundBudget = terrainBudget(modelBudget);
+      const trim = trimTerrain(ground, groundBudget);
+      if (trim.reach !== null) {
+        terrainReach.current = trim.reach;
+        unload = [...unload, ...trim.drop];
+      } else {
+        terrainReach.current = grownReach(terrainReach.current, trim.bytes, groundBudget);
+      }
+      perf.gauge("ground resident (MB)", Math.round(trim.bytes / 1048576));
+      perf.gauge("ground budget (MB)", Math.round(groundBudget / 1048576));
+      perf.gauge(
+        "ground reach (m)",
+        Number.isFinite(terrainReach.current) ? Math.round(terrainReach.current) : -1,
+      );
       geometryStore.removeMany(unload);
       // Over budget: drop the farthest models nothing draws (#6).
       if (modelCache.bytes > modelBudget) {
@@ -770,6 +943,18 @@ export function World(): React.JSX.Element {
     }, STREAM_INTERVAL_MS);
     return () => window.clearInterval(interval);
   }, [streaming, status?.gameOpen, regionEntries, regionByKey, index, loadEntity]);
+
+  // The working set's placement budget is the Hex view's slider.
+  useEffect(() => {
+    cellStreamer.setBudget(hexSettings.budget);
+  }, [hexSettings.budget]);
+
+  useEffect(() => {
+    reportCellError = (cause) => setError(String(cause));
+    return () => {
+      reportCellError = () => {};
+    };
+  }, []);
 
   // The model cache's budget follows the machine's available memory (#6).
   useEffect(() => {
@@ -847,10 +1032,7 @@ export function World(): React.JSX.Element {
   );
 
   const selectionLoaded =
-    selected !== null &&
-    geometry.some(
-      (g) => g.mapKey === selected.mapKey && g.entity.index === selected.entityIndex,
-    );
+    selected !== null && geometryStore.has(keyFor(selected.mapKey, selected.entityIndex));
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -982,7 +1164,7 @@ export function World(): React.JSX.Element {
                         className="accent-[#e0a458]"
                       />
                       <span className="text-ink">Stream HD geometry</span>
-                      <span className="ml-auto text-ink-dim">{geometry.length} loaded</span>
+                      <span className="ml-auto text-ink-dim">{geometryCount} loaded</span>
                     </label>
                     <p className="px-4 pb-1 text-[11px] text-ink-dim">
                       Loads the nearest placed entities' models as you fly, swapping
@@ -1013,7 +1195,7 @@ export function World(): React.JSX.Element {
                   <Section title="Preload">
                     <PreloadPanel
                       placedEntities={preloadable}
-                      loaded={geometry.length}
+                      loaded={geometryCount}
                       running={preloading}
                       busy={busy}
                       onStart={preloadAll}
@@ -1028,6 +1210,15 @@ export function World(): React.JSX.Element {
               )}
 
               <Section title={`Placed (${totalPlaced.toLocaleString()})`}>
+                {grid && <CellPanel grid={grid} stats={cellStreamer.stats()} />}
+                {grid && (
+                  <ClusterPanel
+                    rows={clusterRows(grid, cellStreamer.clusterProgress(), zoneBytes)}
+                    onLoad={loadZone}
+                    onRelease={releaseZone}
+                    onMeasured={measuredZone}
+                  />
+                )}
                 <PlacedList
                   entries={entries}
                   selectedKey={selected?.mapKey ?? null}
@@ -1189,8 +1380,8 @@ export function World(): React.JSX.Element {
           </div>
           <Canvas
             entries={entries}
+            baseFrame={frame}
             index={index}
-            geometry={geometry}
             cameraRef={cameraRef}
             hexSource={hexSource}
             edits={edits}
@@ -1371,10 +1562,11 @@ type HexSource = (camGta: readonly [number, number, number]) => OverlayCell[];
 
 type CanvasProps = {
   entries: readonly CanvasEntry[];
+  /** Where to frame the camera when no placed map says: the base index's footprint. */
+  baseFrame: { readonly center: [number, number, number]; readonly radius: number } | null;
   /** `entries`, keyed for constant-time lookup. Built by the parent so the
    *  canvas, the selection panel and the streamer all read one index. */
   index: PlacementIndex<CanvasEntry>;
-  geometry: readonly GeometryLoad[];
   cameraRef: { readonly current: CameraPose };
   /** Asks for the hex cells to draw in the scene, or null while that is off. */
   hexSource: { readonly current: HexSource | null };
@@ -1434,12 +1626,16 @@ function boxSlotOf(map: BoxMap | undefined, entityIndex: number): BoxSlot | unde
   return mesh ? { mesh, slot: map.slot[row]! } : undefined;
 }
 
-/** The LOD-swap state for one loaded entity. */
+/**
+ * The LOD-swap state for one loaded entity. Its meshes are not here: it is an
+ * instance in the `InstancedModels` pools of its model, under `key`.
+ */
 type LoadedGeometry = {
-  readonly holder: THREE.Group;
-  /** The model whose shared geometry this holder's meshes draw. */
+  readonly key: string;
+  /** The model whose shared geometry this entity's instances draw. */
   readonly model: WorldModel;
-  readonly lodGroups: readonly THREE.Mesh[][];
+  /** How many LOD bundles the model has. */
+  readonly lodCount: number;
   readonly lodDist: number;
   readonly positionGta: readonly [number, number, number];
   /** Which entity this is, so a raycast hit and an unload can name it without
@@ -1447,13 +1643,10 @@ type LoadedGeometry = {
   readonly mapKey: string;
   readonly entityIndex: number;
   /**
-   * The LOD bundle currently visible, or -1 before the first pass.
+   * The LOD bundle currently drawn, or -1 before the first pass.
    *
-   * Kept so the per-frame swap only touches meshes when the band actually
-   * changes. Writing `visible` on every mesh of every bundle of every loaded
-   * entity, every frame, is hundreds of thousands of property writes a second
-   * once a preload has filled the world — for a value that is almost always
-   * the one already there.
+   * Kept so the per-frame swap only moves the instance between pools when the
+   * band actually changes, which is almost never between two frames.
    */
   band: number;
 };
@@ -1473,8 +1666,8 @@ type GizmoAxis = {
  */
 function Canvas({
   entries,
+  baseFrame,
   index,
-  geometry,
   cameraRef,
   hexSource,
   edits,
@@ -1487,6 +1680,10 @@ function Canvas({
   busy,
 }: CanvasProps): React.JSX.Element {
   const host = useRef<HTMLDivElement>(null);
+  // The canvas builds what arrives, so it follows every change; it is a few
+  // hooks and a div, so doing it per frame costs nothing.
+  useSyncExternalStore(geometryStore.subscribe, geometryStore.getVersion);
+  const geometry = geometryStore.all();
   const indexRef = useRef(index);
   indexRef.current = index;
   const editsRef = useRef(edits);
@@ -1502,6 +1699,10 @@ function Canvas({
   /** Map key → entity index → the instanced mesh and slot holding its marker. */
   const boxByMap = useRef(new Map<string, BoxMap>());
   const loadedState = useRef(new Map<string, LoadedGeometry>());
+  /** Every resident entity's instance in the per-model instanced meshes. */
+  const instanced = useRef<InstancedModels | null>(null);
+  /** The edit last written into the instanced meshes, per key, to write only changes. */
+  const appliedEdits = useRef(new Map<string, TransformEdit>());
   const lodUpdate = useRef<((cameraWorld: THREE.Vector3) => void) | null>(null);
   /** Bumped to run the geometry sync again when it left models for a later frame. */
   const [syncTick, setSyncTick] = useState(0);
@@ -1544,7 +1745,21 @@ function Canvas({
     // effect can swap its contents without touching boxes or the camera.
     const geometryGroupObject = new THREE.Group();
     world.add(geometryGroupObject);
+    // Nothing in this chain ever moves, so its matrices are computed once. With
+    // the defaults every frame multiplied a matrix for each of the thousands of
+    // instanced meshes below it, for the identity they all still were.
+    // A parent that rewrites its matrix forces every descendant to recompute,
+    // so the scene itself has to stand still as well.
+    scene.matrixAutoUpdate = false;
+    world.updateMatrix();
+    world.matrixAutoUpdate = false;
+    geometryGroupObject.matrixAutoUpdate = false;
+    world.updateMatrixWorld(true);
+    // After the line above, not before: a group that does not update its own
+    // world matrix never computes it, and the meshes below multiply by it.
+    geometryGroupObject.matrixWorldAutoUpdate = false;
     geometryGroup.current = geometryGroupObject;
+    instanced.current = new InstancedModels(geometryGroupObject, shadowed);
 
     // The hex cells the loader would hold, drawn on the ground in the same
     // game-space group as the models. Drawn over everything (no depth test), or
@@ -1567,7 +1782,10 @@ function Canvas({
     // The placed content decides how big the grid is: a map a few thousand
     // units across still sits on a grid that covers it. The cell size stays
     // constant (10 units) while the total grows with the content's radius.
-    const { center, radius } = boundsOfColumns(entries.map((entry) => entry.placements));
+    const { center, radius } =
+      entries.length === 0 && baseFrame
+        ? baseFrame
+        : boundsOfColumns(entries.map((entry) => entry.placements));
     const gridSize = Math.max(400, Math.ceil((radius * 2.4) / 100) * 100);
     const grid = new THREE.GridHelper(
       gridSize,
@@ -2111,27 +2329,11 @@ function Canvas({
           };
         }
       }
-      // Straight off the loaded set, and only the LOD bundle on screen. The
-      // flat list this replaces had to be rebuilt from a full traverse every
-      // time anything loaded; a click is rare enough to pay for itself here.
-      // Testing only the visible band is also the correct behaviour — a hidden
-      // LOD used to be selectable through the one being drawn.
-      for (const loaded of loadedState.current.values()) {
-        const meshes = loaded.lodGroups[loaded.band];
-        if (!meshes) continue;
-        for (const mesh of meshes) {
-          const hits = raycaster.intersectObject(mesh, false);
-          const first = hits[0];
-          if (!first) continue;
-          if (!best || first.distance < best.distance) {
-            best = {
-              mapKey: loaded.mapKey,
-              entityIndex: loaded.entityIndex,
-              distance: first.distance,
-            };
-          }
-        }
-      }
+      // Instanced meshes: the hit's instance id resolves to its entity, and only
+      // the LOD bundle on screen is tested (a hidden one used to be selectable
+      // through the one being drawn).
+      const instanceHit = instanced.current?.pick(raycaster);
+      if (instanceHit && (!best || instanceHit.distance < best.distance)) best = instanceHit;
       return best;
     };
 
@@ -2154,9 +2356,11 @@ function Canvas({
 
     const clock = new THREE.Clock();
     let frame = 0;
+    let ticks = 0;
     let lastFrameAt = 0;
     const tick = () => {
       frame = requestAnimationFrame(tick);
+      ticks += 1;
       // Wall clock between two `tick` entries, not the time spent inside one.
       // What matters is whether the display is keeping up, and the gap is what
       // says so — work done outside this callback still lands in it.
@@ -2220,6 +2424,19 @@ function Canvas({
       perf.gauge("geometries", renderer.info.memory.geometries);
       perf.gauge("textures", renderer.info.memory.textures);
       perf.gauge("resident models", loadedState.current.size);
+      // The instanced meshes are what the models cost in draw calls: one per
+      // model, LOD bundle and part, not one per entity. Walking every pool is
+      // not free, so it is sampled, not per frame.
+      if (ticks % 15 === 0) {
+        perf.gauge("texture cache", textureCache.size);
+        perf.gauge("shared models", sharedModels.size);
+      }
+      if (ticks % 15 === 0 && instanced.current) {
+        const stats = instanced.current.stats();
+        perf.gauge("instanced meshes drawn", stats.drawn);
+        perf.gauge("instanced meshes", stats.meshes);
+        perf.gauge("instances drawn", stats.instances);
+      }
       // The whole callback in JS. `frame` is the wall gap between callbacks and
       // `render` only the submit call: if this is small while `frame` is large,
       // the time is outside our JS (GPU back-pressure, compositing); if it is
@@ -2227,20 +2444,22 @@ function Canvas({
       perf.record("tick js", performance.now() - now);
     };
 
-    /** Lay every live edit onto its box instance or geometry holder. */
+    /**
+     * Lay every live edit onto its marker instance or its model instance.
+     *
+     * A model instance is rewritten only when its edit object changed (edits
+     * are immutable, so identity says so), because every write re-uploads the
+     * pool's matrix buffer. An edit that went away puts the entity back on its
+     * placement. A marker is still rewritten every frame, as it always was.
+     */
     const applyEdits = (): void => {
+      const models = instanced.current;
+      const applied = appliedEdits.current;
       for (const [key, edit] of editsRef.current) {
-        const loaded = loadedState.current.get(key);
-        if (loaded) {
-          loaded.holder.position.set(edit.position[0], edit.position[1], edit.position[2]);
-          loaded.holder.quaternion.set(
-            edit.rotation[0],
-            edit.rotation[1],
-            edit.rotation[2],
-            edit.rotation[3],
-          );
-          const [sx, sy, sz] = placementScale(edit.scaleXy, edit.scaleZ);
-          loaded.holder.scale.set(sx, sy, sz);
+        if (models?.has(key)) {
+          if (applied.get(key) === edit) continue;
+          applied.set(key, edit);
+          models.setMatrix(key, editMatrix(edit));
         } else {
           // Not loaded, so the edit rides on the marker box instead. Only this
           // branch needs the key taken apart, and only for entities under edit.
@@ -2248,6 +2467,14 @@ function Canvas({
           if (!target) continue;
           setInstanceTransform(boxSlotOf(boxByMap.current.get(target.mapKey), target.entityIndex), edit);
         }
+      }
+      if (applied.size === 0) return;
+      for (const key of applied.keys()) {
+        if (editsRef.current.has(key)) continue;
+        applied.delete(key);
+        const target = parseKey(key);
+        const base = target && indexRef.current.placement(target.mapKey, target.entityIndex);
+        if (base) models?.setMatrix(key, editMatrix(editOf(base)));
       }
     };
 
@@ -2288,7 +2515,47 @@ function Canvas({
     const observer = new ResizeObserver(resize);
     observer.observe(container);
 
+    // The debug bridge reads and moves the fly camera through this; it is a
+    // no-op unless the bridge is on. `set` writes the same state WASD does.
+    registerCamera({
+      pose: () => ({
+        position: [state.position.x, state.position.y, state.position.z],
+        yaw: state.yaw,
+        pitch: state.pitch,
+      }),
+      set: (position, yaw, pitch) => {
+        state.position.set(position[0], position[1], position[2]);
+        state.yaw = yaw;
+        state.pitch = pitch;
+      },
+      setKey: (key, down) => {
+        if (down) state.pressed.add(key);
+        else state.pressed.delete(key);
+      },
+      capture: () => {
+        // The drawing buffer is cleared after compositing, so draw and read in
+        // the same task.
+        renderer.render(scene, camera);
+        return renderer.domElement.toDataURL("image/png");
+      },
+      probe: (match) => {
+        const [cx, cy, cz] = worldToGta([camera.position.x, camera.position.y, camera.position.z]);
+        const lines: string[] = [];
+        for (const loaded of loadedState.current.values()) {
+          const name = indexRef.current.placement(loaded.mapKey, loaded.entityIndex)?.name ?? "";
+          if (!name.toLowerCase().includes(match)) continue;
+          const [x, y, z] = loaded.positionGta;
+          const dist = Math.hypot(x - cx, y - cy, z - cz);
+          lines.push(
+            `${name} #${loaded.entityIndex} dist=${dist.toFixed(0)} lodDist=${loaded.lodDist} band=${loaded.band}/${loaded.lodCount}`,
+          );
+        }
+        return lines;
+      },
+    });
+
     return () => {
+      registerCamera(null);
       cancelAnimationFrame(frame);
       observer.disconnect();
       window.removeEventListener("keydown", onKeyDown);
@@ -2299,13 +2566,17 @@ function Canvas({
       renderer.domElement.removeEventListener("wheel", onWheel);
       renderer.domElement.removeEventListener("click", onClick);
       renderer.domElement.removeEventListener("dblclick", onDoubleClick);
+      instanced.current?.dispose();
+      instanced.current = null;
+      appliedEdits.current = new Map();
       disposeObject3D(geometryGroupObject);
       hexLines.geometry.dispose();
       (hexLines.material as THREE.Material).dispose();
       disposeObject3D(gizmo);
-      // `disposeObject3D` just freed every shared buffer; forget them so the
-      // rebuild that follows makes fresh ones instead of reusing dead entries.
-      sharedModels.clear();
+      // The instanced meshes only borrowed the shared buffers, so free those
+      // here and forget them: the rebuild that follows makes fresh ones instead
+      // of reusing dead entries.
+      disposeAllShared();
       worldGroup.current = null;
       geometryGroup.current = null;
       highlight.current = null;
@@ -2325,7 +2596,7 @@ function Canvas({
     // `cameraRef` is a stable ref owned by the parent; writing its `position`
     // here is how the streamer reads the camera, not a reactive dependency.
     // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [entries, shadowed, onSelect]);
+  }, [entries, baseFrame, shadowed, onSelect]);
 
   // Streamed geometry: sync only the loads that changed into the geometry
   // group. Building every loaded model's meshes from scratch on each pass made
@@ -2354,11 +2625,9 @@ function Canvas({
     // and a profile does not.
     const syncStarted = performance.now();
 
+    const models = instanced.current;
+    if (!models) return;
     const cameraWorld = new THREE.Vector3();
-    const matrix = new THREE.Matrix4();
-    const position = new THREE.Vector3();
-    const quaternion = new THREE.Quaternion();
-    const scale = new THREE.Vector3();
 
     const previous = loadedState.current;
     const next = new Map<string, LoadedGeometry>();
@@ -2388,29 +2657,12 @@ function Canvas({
         continue;
       }
       built += 1;
-      const holder = new THREE.Group();
-      position.set(load.entity.position[0], load.entity.position[1], load.entity.position[2]);
-      quaternion.set(
-        load.entity.rotation[0],
-        load.entity.rotation[1],
-        load.entity.rotation[2],
-        load.entity.rotation[3],
-      );
-      const [sx, sy, sz] = placementScale(load.entity.scaleXy, load.entity.scaleZ);
-      scale.set(sx, sy, sz);
-      matrix.compose(position, quaternion, scale);
-      holder.applyMatrix4(matrix);
-      holder.updateMatrixWorld();
-
-      const lodGroups = buildLodMeshes(load, shadowed);
-      for (const meshes of lodGroups) {
-        for (const mesh of meshes) holder.add(mesh);
-      }
-      group.add(holder);
+      const lods = acquireShared(load.model).lods;
+      models.add(key, load.mapKey, load.entity.index, lods, editMatrix(load.entity));
       next.set(key, {
-        holder,
+        key,
         model: load.model,
-        lodGroups,
+        lodCount: lods.length,
         lodDist: load.entity.lodDist,
         positionGta: load.entity.position,
         mapKey: load.mapKey,
@@ -2420,7 +2672,7 @@ function Canvas({
 
       // The entity now has real geometry; its box marker must step aside. A
       // model that produced no geometry keeps its marker rather than vanishing.
-      if (lodGroups.length > 0) {
+      if (lods.length > 0) {
         setInstanceScale(boxSlotOf(boxByMap.current.get(load.mapKey), load.entity.index), 0);
       }
     }
@@ -2435,10 +2687,10 @@ function Canvas({
     if (carried !== previous.size) {
       for (const [key, loaded] of previous) {
         if (next.has(key)) continue;
-        // The meshes only borrow their geometry and material, so detaching
-        // them is not disposing them: the last entity of a model to go does.
-        loaded.holder.clear();
-        group.remove(loaded.holder);
+        // Leaving the pools is not disposing the geometry and material they
+        // share: the last entity of a model to go does that.
+        models.remove(key);
+        appliedEdits.current.delete(key);
         releaseShared(loaded.model);
         const placement = indexRef.current.placement(loaded.mapKey, loaded.entityIndex);
         if (placement) {
@@ -2455,21 +2707,18 @@ function Canvas({
       cameraWorld.copy(cameraPosition);
       const [cx, cy, cz] = worldToGta([cameraWorld.x, cameraWorld.y, cameraWorld.z]);
       for (const loaded of next.values()) {
-        const { lodGroups, lodDist, positionGta } = loaded;
+        const { lodCount, lodDist, positionGta } = loaded;
         const dist = Math.hypot(
           positionGta[0] - cx,
           positionGta[1] - cy,
           positionGta[2] - cz,
         );
-        const band = lodBandForDistance(dist, lodDist, lodGroups.length);
-        // A distance check per entity per frame is cheap; writing `visible` on
-        // every mesh of every bundle is not, and the band a model is in almost
-        // never changes between two frames.
+        const band = lodBandForDistance(dist, lodDist, lodCount);
+        // A distance check per entity per frame is cheap; moving an instance
+        // between pools is not, and the band an entity is in almost never
+        // changes between two frames.
         if (band === loaded.band) continue;
-        for (let i = 0; i < lodGroups.length; i += 1) {
-          const visible = i === band;
-          for (const mesh of lodGroups[i]) mesh.visible = visible;
-        }
+        models.setBand(loaded.key, band);
         loaded.band = band;
       }
     };
@@ -2480,7 +2729,7 @@ function Canvas({
     return () => cancelAnimationFrame(frame);
     // `entries` is in the deps because the setup effect tears the geometry
     // group down when the placed maps change; this effect must repopulate it.
-  }, [geometry, entries, shadowed, syncTick]);
+  }, [geometry, entries, baseFrame, shadowed, syncTick]);
 
   // Apply the selection to the outline without rebuilding the scene.
   useEffect(() => {
@@ -2518,7 +2767,7 @@ function Canvas({
   return (
     <div className="relative min-h-0 flex-1">
       <div ref={host} className="min-h-0 h-full bg-surface-0" />
-      {totalCount(entries) === 0 && !busy && (
+      {totalCount(entries) === 0 && !baseFrame && !busy && (
         <p className="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-ink-dim">
           The world is empty. Place a map to fill it.
         </p>
@@ -2532,7 +2781,12 @@ function totalCount(entries: readonly CanvasEntry[]): number {
 }
 
 /** One part's GPU resources, made once per model and drawn by every entity. */
-type SharedPart = { readonly geometry: THREE.BufferGeometry; readonly material: THREE.Material };
+type SharedPart = {
+  readonly geometry: THREE.BufferGeometry;
+  readonly material: THREE.Material;
+  /** The `textureCache` keys this part holds, released with it. */
+  readonly textureKeys: readonly string[];
+};
 type SharedModel = { readonly lods: readonly (readonly SharedPart[])[]; refs: number };
 
 /**
@@ -2569,12 +2823,20 @@ function releaseShared(model: WorldModel): void {
   shared.refs -= 1;
   if (shared.refs > 0) return;
   for (const lod of shared.lods) {
-    for (const part of lod) {
-      part.geometry.dispose();
-      part.material.dispose();
-    }
+    for (const part of lod) disposePart(part);
   }
   sharedModels.delete(model);
+}
+
+/**
+ * Free one part: its geometry, its material, and its hold on its textures.
+ * `material.dispose()` does not touch the textures it points at, which is what
+ * let every texture of the session stay resident (#23).
+ */
+function disposePart(part: SharedPart): void {
+  part.geometry.dispose();
+  part.material.dispose();
+  for (const key of part.textureKeys) textureCache.release(key);
 }
 
 function buildSharedParts(
@@ -2584,6 +2846,10 @@ function buildSharedParts(
   const parts: SharedPart[] = [];
   for (const part of bundle.parts) {
     if (part.positions.length === 0) continue;
+    // Shadow proxies and vertex-colour helpers are not drawn by the reference;
+    // here they were solid hulls inside every tree.
+    const draw = partDraw(part.shaderFile, part.renderBucket);
+    if (draw === "hidden") continue;
     // Every array here is a view over the IPC response, handed to three.js
     // without a copy. `BufferAttribute` uploads it and three.js keeps the
     // reference, which is what keeps the response buffer alive exactly as
@@ -2608,6 +2874,8 @@ function buildSharedParts(
     if (resolved.diffuse) {
       material.map = resolved.diffuse;
       material.color.set(0xffffff);
+      // Leaves, fences and grates: the diffuse alpha is coverage.
+      if (draw === "cutout") material.alphaTest = ALPHA_TEST_REF;
       material.needsUpdate = true;
     }
     if (resolved.normal) {
@@ -2622,22 +2890,51 @@ function buildSharedParts(
       material.normalScale = new THREE.Vector2(1, -1);
       material.needsUpdate = true;
     }
-    parts.push({ geometry, material });
+    // Ground blends four layers by vertex data; everything above is what the
+    // other shaders get, and the terrain keeps its lighting and its normal map.
+    if (part.layers && part.colours) {
+      setTerrainAttributes(geometry, part.colours, part.uvs1);
+      applyTerrainBlend(material, { layers: resolved.layers, mask: resolved.mask });
+    }
+    parts.push({ geometry, material, textureKeys: resolved.keys });
   }
   return parts;
 }
 
-/** The three.js meshes for one load's LODs, one array per bundle. */
-function buildLodMeshes(load: GeometryLoad, shadowed: boolean): THREE.Mesh[][] {
-  const shared = acquireShared(load.model);
-  return shared.lods.map((parts) =>
-    parts.map((part) => {
-      const mesh = new THREE.Mesh(part.geometry, part.material);
-      mesh.castShadow = shadowed;
-      mesh.receiveShadow = shadowed;
-      return mesh;
-    }),
-  );
+/** Free every shared geometry and material, and forget them. */
+function disposeAllShared(): void {
+  for (const shared of sharedModels.values()) {
+    for (const lod of shared.lods) {
+      for (const part of lod) {
+        part.geometry.dispose();
+        part.material.dispose();
+      }
+    }
+  }
+  sharedModels.clear();
+  textureCache.clear();
+}
+
+const editScratch = {
+  matrix: new THREE.Matrix4(),
+  position: new THREE.Vector3(),
+  quaternion: new THREE.Quaternion(),
+  scale: new THREE.Vector3(),
+};
+
+/** The game-space matrix for a transform: a placement's, or an edit's. The result is reused. */
+function editMatrix(t: {
+  readonly position: readonly [number, number, number];
+  readonly rotation: readonly [number, number, number, number];
+  readonly scaleXy: number;
+  readonly scaleZ: number;
+}): THREE.Matrix4 {
+  const { matrix, position, quaternion, scale } = editScratch;
+  position.set(t.position[0], t.position[1], t.position[2]);
+  quaternion.set(t.rotation[0], t.rotation[1], t.rotation[2], t.rotation[3]);
+  const [sx, sy, sz] = placementScale(t.scaleXy, t.scaleZ);
+  scale.set(sx, sy, sz);
+  return matrix.compose(position, quaternion, scale);
 }
 
 /**
@@ -2683,9 +2980,20 @@ function updateHexLines(lines: THREE.LineSegments, cells: readonly OverlayCell[]
 
 /** The texture map for one part, resolved against the model's uploaded blocks. */
 function resolvePartTextures(
-  part: { readonly diffuse: number | null; readonly normal: number | null },
+  part: {
+    readonly diffuse: number | null;
+    readonly normal: number | null;
+    readonly layers?: readonly (number | null)[] | null;
+    readonly mask?: number | null;
+  },
   textures: WorldModel["textures"],
-): { diffuse: THREE.Texture | null; normal: THREE.Texture | null } {
+): {
+  diffuse: THREE.Texture | null;
+  normal: THREE.Texture | null;
+  layers: (THREE.Texture | null)[];
+  mask: THREE.Texture | null;
+  keys: string[];
+} {
   // A texture whose section came back empty counts as unresolved, which the
   // caller already handles by leaving the part flat grey. Better that than a
   // throw from inside the render setup.
@@ -2694,13 +3002,29 @@ function resolvePartTextures(
   );
   const diffuse = part.diffuse === null ? null : byHash.get(part.diffuse);
   const normal = part.normal === null ? null : byHash.get(part.normal);
+  // Each upload holds the texture for the part until the part is disposed.
+  const keys: string[] = [];
+  const hold = (
+    texture: WorldModel["textures"][number] | null | undefined,
+    colorSpace: THREE.ColorSpace,
+  ): THREE.Texture | null => {
+    if (!texture) return null;
+    keys.push(textureKey(texture, colorSpace));
+    return uploadTexture(texture, colorSpace);
+  };
   return {
     // Diffuse carries colour and is authored in sRGB; a normal map carries
     // vectors and must stay linear. Getting this backwards washes the whole
     // scene out, and it is set per slot because the texture does not know
     // which it is.
-    diffuse: diffuse ? uploadTexture(diffuse, THREE.SRGBColorSpace) : null,
-    normal: normal ? uploadTexture(normal, THREE.NoColorSpace) : null,
+    diffuse: hold(diffuse, THREE.SRGBColorSpace),
+    normal: hold(normal, THREE.NoColorSpace),
+    // The ground's layers are colour; its mask is a weight.
+    layers: (part.layers ?? []).map((hash) =>
+      hold(hash === null ? null : byHash.get(hash), THREE.SRGBColorSpace),
+    ),
+    mask: hold(part.mask == null ? null : byHash.get(part.mask), THREE.NoColorSpace),
+    keys,
   };
 }
 
@@ -2725,7 +3049,14 @@ const BLOCK_FORMATS: Readonly<Record<string, THREE.CompressedPixelFormat>> = {
  * the colour space is in the key because the same texture can legitimately be
  * bound as both a diffuse and a normal map by two different parts.
  */
-const textureCache = new Map<string, THREE.Texture>();
+const textureCache = new RefCache<THREE.Texture>();
+
+function textureKey(
+  texture: WorldModel["textures"][number],
+  colorSpace: THREE.ColorSpace,
+): string {
+  return `${texture.hash}|${texture.format}|${colorSpace}`;
+}
 
 /**
  * Upload one texture's blocks straight to the GPU.
@@ -2744,10 +3075,14 @@ function uploadTexture(
   texture: WorldModel["textures"][number],
   colorSpace: THREE.ColorSpace,
 ): THREE.Texture {
-  const key = `${texture.hash}|${texture.format}|${colorSpace}`;
-  const cached = textureCache.get(key);
-  if (cached) return cached;
+  return textureCache.acquire(textureKey(texture, colorSpace), () => buildTexture(texture, colorSpace));
+}
 
+/** Build and upload one texture. Called once per key while it has users. */
+function buildTexture(
+  texture: WorldModel["textures"][number],
+  colorSpace: THREE.ColorSpace,
+): THREE.Texture {
   const last = texture.mips[texture.levels.length - 1];
   const complete =
     texture.levels.length > 1 && last !== undefined && last.width <= 1 && last.height <= 1;
@@ -2790,9 +3125,13 @@ function uploadTexture(
   built.minFilter = complete ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
   built.magFilter = THREE.LinearFilter;
   built.generateMipmaps = false;
+  // Once the driver has the levels, the JS side has no use for them, and they
+  // are views over the IPC response the model arrived in: dropping them lets
+  // that buffer go as soon as no geometry needs it.
+  built.onUpdate = () => {
+    built.mipmaps = [];
+  };
   built.needsUpdate = true;
-
-  textureCache.set(key, built);
   return built;
 }
 

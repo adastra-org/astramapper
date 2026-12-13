@@ -9,7 +9,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import * as perf from "./perf";
-import type { PlacementColumns } from "./world/columns";
+import { ARCHETYPE_CLASS, type PlacementColumns } from "./world/columns";
 import { decodePlacements } from "./world/placements";
 import { asFloat32, asUint16, asUint32, Kind, readEnvelope, splitMips } from "./wire";
 
@@ -78,6 +78,12 @@ export type Placed = {
   /** The entity's own LOD distance, the streamer's HD→LOD boundary. */
   readonly lodDist: number;
   readonly children: number;
+  /**
+   * What the archetype record says this is (`ARCHETYPE_CLASS`, from flags, asset
+   * type and bounding box: #9). Absent or 0 means the data says nothing and the
+   * name decides.
+   */
+  readonly archetypeClass?: number;
 };
 
 /** A `.ymap` read for the world. */
@@ -208,14 +214,27 @@ export type WireTexture = {
 export type WorldPart = {
   readonly name: string;
   readonly shader: number;
+  /** Jenkins hash of the `.sps` file name; decides alpha test and hidden parts (`partDraw`).
+   *  Absent in a model cached before v0.3.8. */
+  readonly shaderFile?: number;
+  /** The shader's render bucket: 3 is a cutout. Absent in a model cached before v0.3.8. */
+  readonly renderBucket?: number;
   readonly diffuse: number | null;
   readonly normal: number | null;
   readonly specular: number | null;
+  /** The four ground layers of a `terrain_cb_w_4lyr` shader, by texture hash. */
+  readonly layers: readonly (number | null)[] | null;
+  /** The blend mask of the `_cm` terrain variants, by texture hash. */
+  readonly mask: number | null;
   readonly vertexCount: number;
   readonly triangleCount: number;
   readonly positions: Float32Array;
   readonly normals: Float32Array | null;
   readonly uvs: Float32Array | null;
+  /** Terrain blends only: texcoord1, which the mask is sampled with. */
+  readonly uvs1: Float32Array | null;
+  /** Terrain blends only: `COLOUR0` then `COLOUR1` as RGBA bytes, 8 a vertex. */
+  readonly colours: Uint8Array | null;
   /** `Uint16Array` unless the part indexes 65,536 vertices or more. */
   readonly indices: Uint16Array | Uint32Array;
 };
@@ -259,10 +278,15 @@ export type WorldModel = {
 };
 
 /** The metadata shape the backend writes into the envelope, before decoding. */
-type MetaPart = Omit<WorldPart, "positions" | "normals" | "uvs" | "indices"> & {
+type MetaPart = Omit<
+  WorldPart,
+  "positions" | "normals" | "uvs" | "uvs1" | "colours" | "indices"
+> & {
   readonly positions: number;
   readonly normals: number | null;
   readonly uvs: number | null;
+  readonly uvs1?: number | null;
+  readonly colours?: number | null;
   readonly indices: number;
   readonly indexBits: number;
 };
@@ -321,8 +345,24 @@ export async function worldModelBuffer(path: string): Promise<ArrayBuffer> {
  * build of the wire format is told apart from a good one.
  */
 export function decodeModel(buffer: ArrayBuffer, path: string): WorldModel {
+  return decodeWorldModel(buffer, 0, buffer.byteLength, path);
+}
+
+/**
+ * Decode a compiled model's envelope into a `WorldModel`.
+ *
+ * `byteOffset` and `byteLength` pick the envelope out of a larger buffer: a cell
+ * reply carries each model as a nested envelope, byte for byte what `world_model`
+ * returns, and decodes it here without copying a section.
+ */
+export function decodeWorldModel(
+  buffer: ArrayBuffer,
+  byteOffset: number,
+  byteLength: number,
+  path: string,
+): WorldModel {
   const started = performance.now();
-  const envelope = readEnvelope(buffer);
+  const envelope = readEnvelope(buffer, byteOffset, byteLength);
   if (envelope.kind !== Kind.Model) {
     throw new Error(`${path} came back as envelope kind ${envelope.kind}, not a model`);
   }
@@ -343,9 +383,12 @@ export function decodeModel(buffer: ArrayBuffer, path: string): WorldModel {
     return section ? asFloat32(section) : null;
   };
 
+  const bytes = (index: number | null): Uint8Array | null =>
+    index === null ? null : (envelope.section(index) ?? null);
+
   const decoded: WorldModel = {
     path: meta.path,
-    byteLength: buffer.byteLength,
+    byteLength,
     emptyDrawables: meta.emptyDrawables,
     drawables: meta.drawables.map((drawable) => ({
       ...drawable,
@@ -360,6 +403,10 @@ export function decodeModel(buffer: ArrayBuffer, path: string): WorldModel {
             positions: floats(part.positions) ?? new Float32Array(0),
             normals: floats(part.normals),
             uvs: floats(part.uvs),
+            uvs1: floats(part.uvs1 ?? null),
+            colours: bytes(part.colours ?? null),
+            layers: part.layers ?? null,
+            mask: part.mask ?? null,
             indices: !indices
               ? new Uint16Array(0)
               : part.indexBits === 16
@@ -725,6 +772,37 @@ export const STREAM_VIEW_COS_HALF_ANGLE = Math.cos((60 * Math.PI) / 180);
  */
 export const STREAM_VIEW_NEAR = 60;
 
+/**
+ * How much of its tier radius an entity outside the view cone may load from.
+ *
+ * Out of view is not out of the sphere (turning must not find an empty world),
+ * but it is a lot less urgent: past this fraction of the radius, what is behind
+ * or beside the camera is not a candidate until it comes into view. Unloading
+ * keeps the full radius (x1.5), so a loaded entity that falls out of view stays
+ * put: the gap between 0.5 and 1.5 is the hysteresis.
+ */
+export const STREAM_OFF_VIEW_RADIUS = 0.5;
+
+/**
+ * Whether something `distance` away, at offset `(dx, dy, dz)`, counts as on
+ * screen: inside the near radius, or inside the view cone. No view means
+ * everything is.
+ */
+export function inStreamView(
+  dx: number,
+  dy: number,
+  dz: number,
+  distance: number,
+  view?: StreamView | null,
+): boolean {
+  if (!view || distance <= STREAM_VIEW_NEAR) return true;
+  return (
+    (dx * view.forward[0] + dy * view.forward[1] + dz * view.forward[2]) /
+      Math.max(distance, 1e-6) >=
+    view.cosHalfAngle
+  );
+}
+
 /** One entity the pass decided to load. */
 export type StreamCandidate = {
   readonly mapKey: string;
@@ -749,13 +827,18 @@ export type StreamCandidate = {
  * # What `view` changes, and what it deliberately does not
  *
  * Given a view, the batch is filled with what is **on screen** first and only
- * then with what is behind the camera. It does not change *which* entities are
- * candidates and it does not change the unload rule — both stay the sphere they
- * were. That distinction is the whole design: culling the candidate set to the
- * frustum would mean turning around and finding nothing there, and then a
- * reload storm as the same geometry streams back in. Ordering costs nothing and
- * cannot pop, and with a batch of 24 against a sphere holding thousands, order
- * is what the user actually experiences as load speed.
+ * then with what is behind the camera, and what is off screen is only a
+ * candidate inside `STREAM_OFF_VIEW_RADIUS` of its tier radius. The unload rule
+ * does not look at the view at all: it stays the full sphere (x1.5).
+ *
+ * That split is the design. Culling the candidates to the frustum outright
+ * would mean turning around and finding nothing there, then a reload storm as
+ * the same geometry streams back in. A smaller sphere for what is off screen
+ * keeps the near side of it resident and spends no IPC or memory on the far
+ * side until it is looked at, and because loading starts at 0.5 of the radius
+ * and unloading at 1.5, an entity that drifts in and out of the cone never
+ * thrashes. Ordering still does most of the work: with a batch of 24 against a
+ * sphere holding thousands, order is what the user experiences as load speed.
  *
  * # Why this is not a collect-then-sort
  *
@@ -774,6 +857,7 @@ export function streamingDecision(
   pendingKeys: ReadonlySet<string>,
   batchLimit: number,
   view?: StreamView | null,
+  terrainReach = Infinity,
 ): { load: readonly StreamCandidate[]; unload: readonly string[] } {
   const unload: string[] = [];
   if (batchLimit <= 0 && loadedKeys.size === 0) return { load: [], unload };
@@ -803,6 +887,12 @@ export function streamingDecision(
       const dy = cols.y(row) - cameraGta[1];
       const dz = cols.z(row) - cameraGta[2];
       const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      // The ground the shaders found has a byte budget (`terrainBudget.ts`); past
+      // its reach it is not asked for, so what was dropped for room is not
+      // fetched again.
+      if (distance > terrainReach && isBudgetedGround(cols.name(row), cols.archetypeClass(row))) {
+        continue;
+      }
       if (
         best.length >= batchLimit &&
         batchLimit > 0 &&
@@ -810,12 +900,7 @@ export function streamingDecision(
       ) {
         continue;
       }
-      const inView =
-        !view ||
-        distance <= STREAM_VIEW_NEAR ||
-        (dx * view.forward[0] + dy * view.forward[1] + dz * view.forward[2]) /
-          Math.max(distance, 1e-6) >=
-          view.cosHalfAngle;
+      const inView = inStreamView(dx, dy, dz, distance, view);
       const rank = (inView ? distance : STREAM_OFF_VIEW_PENALTY + distance) + STREAM_PHASE_PENALTY.terrain;
       insertCandidate(
         best,
@@ -876,7 +961,7 @@ export function streamingDecision(
       if (pendingHere?.has(entityIndex)) continue;
 
       const distance = Math.sqrt(distanceSq);
-      const penalty = streamPenaltyOf(cols.name(row), lodLevel);
+      const penalty = streamPenaltyOf(cols.name(row), lodLevel, cols.archetypeClass(row));
       // The view only ever adds to the rank, so distance plus penalty is a floor
       // on it: anything whose floor already loses to the worst candidate kept
       // cannot win, and skips the cone test.
@@ -887,12 +972,9 @@ export function streamingDecision(
       ) {
         continue;
       }
-      const inView =
-        !view ||
-        distance <= STREAM_VIEW_NEAR ||
-        (dx * view.forward[0] + dy * view.forward[1] + dz * view.forward[2]) /
-          Math.max(distance, 1e-6) >=
-          view.cosHalfAngle;
+      const inView = inStreamView(dx, dy, dz, distance, view);
+      // Off view, only the inner part of the sphere is worth loading now.
+      if (!inView && distance > radius * STREAM_OFF_VIEW_RADIUS) continue;
       const rank = (inView ? distance : STREAM_OFF_VIEW_PENALTY + distance) + penalty;
       insertCandidate(
         best,
@@ -923,12 +1005,7 @@ export function streamRank(
   const dy = entity.position[1] - cameraGta[1];
   const dz = entity.position[2] - cameraGta[2];
   const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
-  const inView =
-    !view ||
-    distance <= STREAM_VIEW_NEAR ||
-    (dx * view.forward[0] + dy * view.forward[1] + dz * view.forward[2]) /
-      Math.max(distance, 1e-6) >=
-      view.cosHalfAngle;
+  const inView = inStreamView(dx, dy, dz, distance, view);
   return (inView ? distance : STREAM_OFF_VIEW_PENALTY + distance) + streamPenalty(entity);
 }
 
@@ -996,7 +1073,10 @@ export function terrainRowsOf(cols: PlacementColumns): Uint32Array {
   if (!rows) {
     const found: number[] = [];
     for (let row = 0; row < cols.length; row += 1) {
-      if (streamPenaltyOf(cols.name(row), cols.lodLevel(row)) === STREAM_PHASE_PENALTY.terrain) {
+      if (
+        streamPenaltyOf(cols.name(row), cols.lodLevel(row), cols.archetypeClass(row)) ===
+        STREAM_PHASE_PENALTY.terrain
+      ) {
         found.push(row);
       }
     }
@@ -1021,22 +1101,29 @@ function isTerrainRow(terrain: Uint32Array, row: number): boolean {
 }
 
 /**
- * The phase penalty for one entity. Decided by name where the name is telling
- * (terrain, decal, vegetation) and by LOD tier otherwise: HD structures are
- * the structure phase, the coarse LOD and SLOD tiers go last. A name that
- * matches wrongly only loads its entity in the wrong order; nothing is dropped.
+ * The phase penalty for one entity. Terrain is decided by name, because no
+ * archetype data identifies ground safely (see `cw-core` `filetypes/class.rs`).
+ * Decals and vegetation are decided by the archetype class the backend read from
+ * the `.ytyp` flags and bounding box; where the data says nothing, by name
+ * tokens. Otherwise by LOD tier: HD structures are the structure phase, the
+ * coarse LOD and SLOD tiers go last. A misclassification only loads its entity
+ * in the wrong order; nothing is dropped.
  */
 export function streamPenalty(entity: Placed): number {
-  return streamPenaltyOf(entity.name, entity.lodLevel);
+  return streamPenaltyOf(entity.name, entity.lodLevel, entity.archetypeClass);
 }
 
-/** `streamPenalty` from the two fields it reads, for a scan over columns. */
-export function streamPenaltyOf(name: string, lodLevel: string): number {
+/** `streamPenalty` from the fields it reads, for a scan over columns. */
+export function streamPenaltyOf(name: string, lodLevel: string, archetypeClass = 0): number {
   let byName = namePenalty.get(name);
   if (byName === undefined) {
     byName = classifyName(name);
     namePenalty.set(name, byName);
   }
+  if (byName === STREAM_PHASE_PENALTY.terrain) return byName;
+  if (archetypeClass === ARCHETYPE_CLASS.ground) return STREAM_PHASE_PENALTY.terrain;
+  if (archetypeClass === ARCHETYPE_CLASS.decal) return STREAM_PHASE_PENALTY.decal;
+  if (archetypeClass === ARCHETYPE_CLASS.vegetation) return STREAM_PHASE_PENALTY.vegetation;
   if (byName >= 0) return byName;
   return lodLevel === "ORPHAN_HD" || lodLevel === "HD"
     ? STREAM_PHASE_PENALTY.structure
@@ -1044,18 +1131,44 @@ export function streamPenaltyOf(name: string, lodLevel: string): number {
 }
 
 /**
+ * Whether a placement is ground the shaders found and its name does not say.
+ * The whole-map layer is two populations: the pieces with a terrain token in
+ * their name (395 in the base game, never dropped, as designed in #5) and these
+ * (about 4,900), which are many and small and live under a byte budget.
+ */
+export function isBudgetedGround(name: string, archetypeClass = 0): boolean {
+  if (archetypeClass !== ARCHETYPE_CLASS.ground) return false;
+  let byName = namePenalty.get(name);
+  if (byName === undefined) {
+    byName = classifyName(name);
+    namePenalty.set(name, byName);
+  }
+  return byName !== STREAM_PHASE_PENALTY.terrain;
+}
+
+/**
  * Whether `streamingDecision` would still ask for this placement from this
- * camera: its map is in range and it is inside its own LOD-tier radius. The
- * test a request waiting in a queue has to keep passing to stay there.
+ * camera: its map is in range and it is inside its own LOD-tier radius (the
+ * reduced one when it is off view). The test a request waiting in a queue has
+ * to keep passing to stay there.
  */
 export function stillStreamWanted(
   cameraGta: readonly [number, number, number],
   entry: Pick<RegionEntry, "extentsMin" | "extentsMax">,
   placement: Placed,
+  view?: StreamView | null,
+  terrainReach = Infinity,
 ): boolean {
   // The ground is wanted everywhere (#5), so a waiting terrain request never
-  // goes stale however far the camera has moved.
-  if (streamPenalty(placement) === STREAM_PHASE_PENALTY.terrain) return true;
+  // goes stale however far the camera has moved, except past the reach its
+  // byte budget allows.
+  if (streamPenalty(placement) === STREAM_PHASE_PENALTY.terrain) {
+    if (!isBudgetedGround(placement.name, placement.archetypeClass)) return true;
+    const dx = placement.position[0] - cameraGta[0];
+    const dy = placement.position[1] - cameraGta[1];
+    const dz = placement.position[2] - cameraGta[2];
+    return Math.sqrt(dx * dx + dy * dy + dz * dz) <= terrainReach;
+  }
   const inRange =
     cameraGta[0] >= entry.extentsMin[0] - STREAM_REGION_MARGIN &&
     cameraGta[0] <= entry.extentsMax[0] + STREAM_REGION_MARGIN &&
@@ -1066,7 +1179,15 @@ export function stillStreamWanted(
   const dy = placement.position[1] - cameraGta[1];
   const dz = placement.position[2] - cameraGta[2];
   const radius = entityStreamRadius(placement);
-  return dx * dx + dy * dy + dz * dz <= radius * radius;
+  const distanceSq = dx * dx + dy * dy + dz * dz;
+  if (distanceSq > radius * radius) return false;
+  // The same off-view cut as the decision, so a request for something the
+  // camera turned away from does not sit in the queue.
+  if (!view) return true;
+  const distance = Math.sqrt(distanceSq);
+  return (
+    inStreamView(dx, dy, dz, distance, view) || distance <= radius * STREAM_OFF_VIEW_RADIUS
+  );
 }
 
 /**
@@ -1111,15 +1232,16 @@ function insertCandidate(
 export const STREAM_REGION_MARGIN = 300;
 
 /**
- * The three.js scale for one placement.
+ * The scale for one placement, in the game's Z-up axes.
  *
- * GTA V is Z-up and three.js is Y-up; the world renderer rotates the whole
- * world group `-PI / 2` about X to reconcile them, which maps a GTA axis
- * `(x, y, z)` onto world `(x, z, -y)`. The game's two scale values — uniform
- * in the ground plane, separate on Z — land on the world axes accordingly.
+ * Placement matrices are composed inside the world group, whose `-PI / 2` turn
+ * about X (Z-up game into three.js's Y-up world) is applied afterwards, so the
+ * matrix is in game space like the position and the quaternion are. The game's
+ * two scale values — uniform in the ground plane, separate on Z — are X, Y and
+ * Z there: `YmapEntityDef.Scale = Vector3(scaleXY, scaleXY, scaleZ)`.
  */
 export function placementScale(scaleXy: number, scaleZ: number): [number, number, number] {
-  return [scaleXy, scaleZ, scaleXy];
+  return [scaleXy, scaleXy, scaleZ];
 }
 
 /**

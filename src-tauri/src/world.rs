@@ -130,10 +130,11 @@ pub struct WorldEntity {
     /// world at its instance's transform.
     pub from_mlo: bool,
     pub position: [f32; 3],
-    /// The stored quaternion, as the file carries it — the world view hands it
-    /// to three.js unchanged. Whether the stored form needs conjugating to
-    /// match the reference's world orientation is open; the gate should pin it
-    /// before real geometry is drawn.
+    /// The orientation the entity is drawn with, in the game's Z-up space: the
+    /// reference's `YmapEntityDef.Orientation`, which is the inverse of the
+    /// quaternion a `CEntityDef` stores (an MLO instance's is stored as is, and
+    /// an interior entity's is the instance's times the inverse of its own).
+    /// The world view hands it to three.js unchanged.
     pub rotation: [f32; 4],
     pub scale_xy: f32,
     pub scale_z: f32,
@@ -329,12 +330,7 @@ fn read_model_file(path: &str, keys: &GtaKeys, manager: &RpfManager) -> Result<R
             }
             for bundle in &lods {
                 for part in &bundle.parts {
-                    for hash in [part.diffuse, part.normal, part.specular]
-                        .into_iter()
-                        .flatten()
-                    {
-                        wanted.insert(hash);
-                    }
+                    wanted.extend(part.texture_hashes());
                 }
             }
             ModelDrawable {
@@ -445,9 +441,16 @@ pub struct WireBundle {
 pub struct WirePart {
     pub name: String,
     pub shader: u32,
+    /// Jenkins hash of the `.sps` file name; see `MeshPart::shader_file`.
+    pub shader_file: u32,
+    pub render_bucket: u8,
     pub diffuse: Option<u32>,
     pub normal: Option<u32>,
     pub specular: Option<u32>,
+    /// The ground layers of a terrain blend, by hash. See `MeshPart::layers`.
+    pub layers: Option<[Option<u32>; 4]>,
+    /// The terrain blend mask, by hash.
+    pub mask: Option<u32>,
     pub vertex_count: usize,
     pub triangle_count: usize,
     /// Section holding `f32` triples.
@@ -456,6 +459,10 @@ pub struct WirePart {
     pub normals: Option<usize>,
     /// Section holding `f32` pairs, absent when there was no texcoord0.
     pub uvs: Option<usize>,
+    /// Section holding `f32` pairs of texcoord1, for a terrain blend.
+    pub uvs1: Option<usize>,
+    /// Section holding the terrain blend colours: eight bytes a vertex.
+    pub colours: Option<usize>,
     pub indices: usize,
     /// 16 or 32. Every part in a 3,382-part sample of stock geometry indexed
     /// fewer than 65,536 vertices, which halves the index payload, but a part
@@ -492,9 +499,13 @@ fn wire_drawables(drawables: &[ModelDrawable], envelope: &mut Envelope) -> Vec<W
                             WirePart {
                                 name: part.name.clone(),
                                 shader: part.shader,
+                                shader_file: part.shader_file,
+                                render_bucket: part.render_bucket,
                                 diffuse: part.diffuse,
                                 normal: part.normal,
                                 specular: part.specular,
+                                layers: part.layers,
+                                mask: part.mask,
                                 vertex_count: part.vertex_count,
                                 triangle_count: part.triangle_count,
                                 positions: envelope.push(part.positions.as_bytes()),
@@ -504,6 +515,14 @@ fn wire_drawables(drawables: &[ModelDrawable], envelope: &mut Envelope) -> Vec<W
                                     .map(|buffer| envelope.push(buffer.as_bytes())),
                                 uvs: part
                                     .uvs
+                                    .as_ref()
+                                    .map(|buffer| envelope.push(buffer.as_bytes())),
+                                uvs1: part
+                                    .uvs1
+                                    .as_ref()
+                                    .map(|buffer| envelope.push(buffer.as_bytes())),
+                                colours: part
+                                    .colours
                                     .as_ref()
                                     .map(|buffer| envelope.push(buffer.as_bytes())),
                                 indices: envelope.push(indices),
@@ -591,42 +610,51 @@ pub async fn world_model(
 ) -> Result<tauri::ipc::Response, String> {
     let loaded = game.loaded()?;
     let caps = gpu.get();
-    blocking(move || {
-        // Same hit/miss split as `world_map`, and for a bigger spread: a
-        // compiled model is a texture chain and a mip copy, a cached one is a
-        // mapped read.
-        let compiled = std::sync::atomic::AtomicBool::new(false);
-        let compile = || {
-            compiled.store(true, std::sync::atomic::Ordering::Relaxed);
-            compile_world_model(
-                &path,
-                &loaded.keys,
-                &loaded.manager,
-                Some(loaded.archetypes()),
-                caps,
-            )
-        };
-        let started = std::time::Instant::now();
-        let out = match &loaded.cache {
-            Some(cache) => {
-                let key = crate::cache::model_key(&loaded.manager, &path, caps);
-                cache.get_or_insert_with(key, cw_cache::Kind::Model, compile)
-            }
-            None => compile(),
-        };
-        crate::perf::record(
-            if compiled.load(std::sync::atomic::Ordering::Relaxed) {
-                "world_model (miss)"
-            } else {
-                "world_model (hit)"
-            },
-            started.elapsed(),
-            out.as_ref().map(|b| b.len() as u64).unwrap_or(0),
-        );
-        out
-    })
-    .await
-    .map(tauri::ipc::Response::new)
+    blocking(move || model_envelope(&loaded, caps, &path))
+        .await
+        .map(tauri::ipc::Response::new)
+}
+
+/// One compiled model's envelope, from the cache when it can be.
+///
+/// Shared by [`world_model`] and the batched cell command, so a model that rode
+/// in one is a cache hit for the other.
+pub(crate) fn model_envelope(
+    loaded: &crate::explorer::Loaded,
+    caps: crate::textures::GpuCaps,
+    path: &str,
+) -> Result<Vec<u8>, String> {
+    // Same hit/miss split as `world_map`, and for a bigger spread: a compiled
+    // model is a texture chain and a mip copy, a cached one is a mapped read.
+    let compiled = std::sync::atomic::AtomicBool::new(false);
+    let compile = || {
+        compiled.store(true, std::sync::atomic::Ordering::Relaxed);
+        compile_world_model(
+            path,
+            &loaded.keys,
+            &loaded.manager,
+            Some(loaded.archetypes()),
+            caps,
+        )
+    };
+    let started = std::time::Instant::now();
+    let out = match &loaded.cache {
+        Some(cache) => {
+            let key = crate::cache::model_key(&loaded.manager, path, caps);
+            cache.get_or_insert_with(key, cw_cache::Kind::Model, compile)
+        }
+        None => compile(),
+    };
+    crate::perf::record(
+        if compiled.load(std::sync::atomic::Ordering::Relaxed) {
+            "world_model (miss)"
+        } else {
+            "world_model (hit)"
+        },
+        started.elapsed(),
+        out.as_ref().map(|b| b.len() as u64).unwrap_or(0),
+    );
+    out
 }
 
 /// What the WebView's GL context accepts, as it reported at world-mode start.
@@ -849,45 +877,52 @@ pub async fn world_map(
     game: State<'_, GameState>,
 ) -> Result<tauri::ipc::Response, String> {
     let loaded = game.loaded()?;
-    blocking(move || {
-        // The closure is what knows whether the cache answered, so it is what
-        // decides which span this call lands in. A hit and a miss are different
-        // work — 48x apart — and one average over both describes neither.
-        let flattened = std::sync::atomic::AtomicBool::new(false);
-        let compile = || {
-            flattened.store(true, std::sync::atomic::Ordering::Relaxed);
-            // Both indexes are built once and kept: scanning every `.ytyp` is
-            // the expensive part, and only a map that places interiors needs it.
-            let map = read_world_map(
-                &path,
-                &loaded.keys,
-                &loaded.manager,
-                Some(loaded.mlo_archetypes()),
-                Some(loaded.names()),
-            )?;
-            crate::placements::encode(&map)
-        };
-        let started = std::time::Instant::now();
-        let out = match &loaded.cache {
-            Some(cache) => {
-                let key = crate::cache::map_key(&loaded.manager, &path, loaded.typ_generation());
-                cache.get_or_insert_with(key, cw_cache::Kind::Map, compile)
-            }
-            None => compile(),
-        };
-        crate::perf::record(
-            if flattened.load(std::sync::atomic::Ordering::Relaxed) {
-                "world_map (miss)"
-            } else {
-                "world_map (hit)"
-            },
-            started.elapsed(),
-            out.as_ref().map(|b| b.len() as u64).unwrap_or(0),
-        );
-        out
-    })
-    .await
-    .map(tauri::ipc::Response::new)
+    blocking(move || map_envelope(&loaded, &path))
+        .await
+        .map(tauri::ipc::Response::new)
+}
+
+/// One map's placement envelope, from the cache when it can be. Shared by
+/// [`world_map`] and the cell index's build, which reads every map of a group.
+pub(crate) fn map_envelope(
+    loaded: &crate::explorer::Loaded,
+    path: &str,
+) -> Result<Vec<u8>, String> {
+    // The closure is what knows whether the cache answered, so it is what
+    // decides which span this call lands in. A hit and a miss are different
+    // work — 48x apart — and one average over both describes neither.
+    let flattened = std::sync::atomic::AtomicBool::new(false);
+    let compile = || {
+        flattened.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Both indexes are built once and kept: scanning every `.ytyp` is
+        // the expensive part, and only a map that places interiors needs it.
+        let map = read_world_map(
+            path,
+            &loaded.keys,
+            &loaded.manager,
+            Some(loaded.mlo_archetypes()),
+            Some(loaded.names()),
+        )?;
+        crate::placements::encode_with(&map, Some(&loaded.archetypes().all))
+    };
+    let started = std::time::Instant::now();
+    let out = match &loaded.cache {
+        Some(cache) => {
+            let key = crate::cache::map_key(&loaded.manager, path, loaded.typ_generation());
+            cache.get_or_insert_with(key, cw_cache::Kind::Map, compile)
+        }
+        None => compile(),
+    };
+    crate::perf::record(
+        if flattened.load(std::sync::atomic::Ordering::Relaxed) {
+            "world_map (miss)"
+        } else {
+            "world_map (hit)"
+        },
+        started.elapsed(),
+        out.as_ref().map(|b| b.len() as u64).unwrap_or(0),
+    );
+    out
 }
 
 /// Place a `.ymap` the user picked from disk, whether or not the install's
@@ -913,7 +948,10 @@ pub async fn world_map_file(
             Some(loaded.mlo_archetypes()),
             Some(loaded.names()),
         )?;
-        Ok(tauri::ipc::Response::new(crate::placements::encode(&map)?))
+        Ok(tauri::ipc::Response::new(crate::placements::encode_with(
+            &map,
+            Some(&loaded.archetypes().all),
+        )?))
     })
     .await
 }
@@ -999,7 +1037,7 @@ pub fn flatten_ymap(
             is_mlo: entity.is_mlo,
             from_mlo: false,
             position: entity.def.position,
-            rotation: entity.def.rotation,
+            rotation: entity.orientation(),
             scale_xy: entity.def.scale_xy,
             scale_z: entity.def.scale_z,
             parent_index: entity.def.parent_index,

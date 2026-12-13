@@ -841,3 +841,603 @@ fn an_unresolvable_archetype_names_no_file() {
         None
     );
 }
+
+/// The numbers #4 chooses its defaults from: how the base game's placements
+/// fall into the adaptive partition at several thresholds, and how far a
+/// working set under several budgets reaches in the city and in the country.
+///
+/// ```text
+/// cargo test -p astramapper --release --test world_gate -- --ignored --nocapture density
+/// ```
+#[test]
+#[ignore = "needs a local GTA V install"]
+fn density_of_the_base_game_under_the_adaptive_partition() {
+    use astramapper_lib::cells::{sizes_for, PartitionParams};
+    use astramapper_lib::placements::{decode, encode};
+    use astramapper_lib::world_index::WorldIndex;
+
+    let (manager, keys) = scan();
+    let archetypes = cw_core::filetypes::index_archetypes(&manager, &keys);
+    let names = manager.index_names();
+
+    let started = std::time::Instant::now();
+    let decoded: Vec<_> = ymaps_in_group(&manager, "base")
+        .iter()
+        .filter_map(|(path, _)| {
+            let map =
+                read_world_map(path, &keys, &manager, Some(&archetypes.mlo), Some(&names)).ok()?;
+            decode(&encode(&map).ok()?).ok()
+        })
+        .collect();
+    println!(
+        "read {} maps in {:.1}s",
+        decoded.len(),
+        started.elapsed().as_secs_f64()
+    );
+
+    // Camera spots in game coordinates: Legion Square, the Los Santos airport,
+    // Sandy Shores, Paleto Bay, Mount Chiliad.
+    let spots = [
+        ("Legion Square", 195.0, -933.0),
+        ("LS airport", -1337.0, -3044.0),
+        ("Sandy Shores", 1850.0, 3700.0),
+        ("Paleto Bay", -150.0, 6200.0),
+        ("Mount Chiliad", 450.0, 5500.0),
+    ];
+
+    for fine in [100.0, 50.0] {
+        for threshold in [500usize, 1000, 2000, 4000] {
+            let params = PartitionParams {
+                sizes: sizes_for(fine, 5),
+                threshold,
+            };
+            let index = WorldIndex::build("gate", "base", &decoded, 0, params).expect("build");
+            let counts: Vec<u32> = index.partition.leaves.iter().map(|l| l.count).collect();
+            let max = counts.iter().copied().max().unwrap_or(0);
+            let mut sorted = counts.clone();
+            sorted.sort_unstable();
+            let p50 = sorted[sorted.len() / 2];
+            let p99 = sorted[sorted.len() * 99 / 100];
+            let mut per_level = [0usize; 8];
+            for leaf in &index.partition.leaves {
+                per_level[leaf.level as usize] += 1;
+            }
+            println!(
+                "fine {fine} m, threshold {threshold}: {} placements ({} terrain), {} leaves, \
+                 leaf count p50 {p50} p99 {p99} max {max}, per level {:?}",
+                index.report.placements,
+                index.report.terrain,
+                index.report.leaves,
+                &per_level[..5]
+            );
+            if fine == 100.0 {
+                for budget in [20_000usize, 50_000, 100_000] {
+                    let reach: Vec<String> = spots
+                        .iter()
+                        .map(|(name, x, y)| {
+                            let set = index.partition.working_set(*x, *y, budget);
+                            format!("{name} {} cells {:.0} m", set.leaves.len(), set.reach)
+                        })
+                        .collect();
+                    println!("    budget {budget}: {}", reach.join("; "));
+                }
+            }
+        }
+    }
+}
+
+/// How big a cell's reply really is, and whether every model it names compiles.
+/// Terrain, the densest leaf and a median leaf, over the base game.
+#[test]
+#[ignore = "needs a local GTA V install"]
+fn cell_replies_over_the_base_game() {
+    use astramapper_lib::cells::PartitionParams;
+    use astramapper_lib::placements::{decode, encode};
+    use astramapper_lib::textures::GpuCaps;
+    use astramapper_lib::world_index::{resolve_assets, CellRef, WorldIndex, TERRAIN_LEVEL};
+    use std::collections::HashSet;
+
+    let (manager, keys) = scan();
+    let archetypes = cw_core::filetypes::index_archetypes(&manager, &keys);
+    let names = manager.index_names();
+    let decoded: Vec<_> = ymaps_in_group(&manager, "base")
+        .iter()
+        .filter_map(|(path, _)| {
+            let map =
+                read_world_map(path, &keys, &manager, Some(&archetypes.mlo), Some(&names)).ok()?;
+            decode(&encode(&map).ok()?).ok()
+        })
+        .collect();
+    let index =
+        WorldIndex::build("gate", "base", &decoded, 0, PartitionParams::default()).expect("build");
+
+    let mut by_size: Vec<_> = index.partition.leaves.iter().collect();
+    by_size.sort_by_key(|l| l.count);
+    let cells = [
+        (
+            "terrain",
+            CellRef {
+                level: TERRAIN_LEVEL,
+                q: 0,
+                r: 0,
+            },
+        ),
+        ("densest", {
+            let l = by_size.last().expect("a leaf");
+            CellRef {
+                level: l.level,
+                q: l.q,
+                r: l.r,
+            }
+        }),
+        ("median", {
+            let l = by_size[by_size.len() / 2];
+            CellRef {
+                level: l.level,
+                q: l.q,
+                r: l.r,
+            }
+        }),
+    ];
+    for (label, cell) in cells {
+        let gathered = index.gather(&[cell]);
+        let names = index.names_in(&gathered);
+        let (assets, paths) =
+            resolve_assets(&names, &HashSet::new(), |n| find_model_for(&manager, n));
+        let started = std::time::Instant::now();
+        let mut ok = 0usize;
+        let mut bytes = 0usize;
+        let mut failed = Vec::new();
+        for path in &paths {
+            match compile_world_model(path, &keys, &manager, Some(&archetypes), GpuCaps::default())
+            {
+                Ok(b) => {
+                    ok += 1;
+                    bytes += b.len();
+                }
+                Err(e) => failed.push(format!("{path}: {e}")),
+            }
+        }
+        println!(
+            "{label}: {} placements, {} names, {} models: {ok} ok, {} failed, {:.1} MB in {:.1}s, {} unresolved",
+            gathered.ids.len(),
+            names.len(),
+            paths.len(),
+            failed.len(),
+            bytes as f64 / 1048576.0,
+            started.elapsed().as_secs_f64(),
+            assets.iter().filter(|a| a.path.is_none()).count()
+        );
+        for f in failed.iter().take(5) {
+            println!("    {f}");
+        }
+    }
+}
+
+/// The base game's leaves read out per zone cluster: how many cells, placements
+/// and distinct models each named zone holds, where its cells really are, and
+/// which cells fell outside every region. Cheap (a few seconds); use it to tune
+/// `src-tauri/data/zones.json`.
+///
+/// ```text
+/// cargo test -p astramapper --release --test world_gate -- --ignored --nocapture zone_clusters_over
+/// ```
+#[test]
+#[ignore = "needs a local GTA V install"]
+fn zone_clusters_over_the_base_game() {
+    use astramapper_lib::cells::PartitionParams;
+    use astramapper_lib::clusters::COUNTRYSIDE_KEY;
+    use astramapper_lib::placements::{decode, encode};
+    use astramapper_lib::world_index::WorldIndex;
+
+    let (manager, keys) = scan();
+    let archetypes = cw_core::filetypes::index_archetypes(&manager, &keys);
+    let names = manager.index_names();
+    let decoded: Vec<_> = ymaps_in_group(&manager, "base")
+        .iter()
+        .filter_map(|(path, _)| {
+            let map =
+                read_world_map(path, &keys, &manager, Some(&archetypes.mlo), Some(&names)).ok()?;
+            decode(&encode(&map).ok()?).ok()
+        })
+        .collect();
+    let index =
+        WorldIndex::build("gate", "base", &decoded, 0, PartitionParams::default()).expect("build");
+    let leaves = &index.partition.leaves;
+    println!(
+        "{} leaves, {} placements partitioned, {} terrain",
+        leaves.len(),
+        index.report.placements - index.report.terrain,
+        index.report.terrain
+    );
+    for cluster in &index.clusters.list {
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for &i in &cluster.leaves {
+            let l = &leaves[i as usize];
+            x0 = x0.min(l.x);
+            y0 = y0.min(l.y);
+            x1 = x1.max(l.x);
+            y1 = y1.max(l.y);
+        }
+        let bbox = if cluster.leaf_count > 0 {
+            format!("centres x {x0:.0}..{x1:.0}, y {y0:.0}..{y1:.0}")
+        } else {
+            "no leaves".to_string()
+        };
+        println!(
+            "{:<14} {:>5} leaves {:>8} placements {:>6} models  {bbox}",
+            cluster.name, cluster.leaf_count, cluster.placements, cluster.models
+        );
+    }
+    let in_a_cluster: usize = index.clusters.list.iter().map(|c| c.leaf_count).sum();
+    assert_eq!(in_a_cluster, leaves.len(), "every leaf is in exactly one");
+
+    // The heaviest cells nobody claimed, to see what a region would have to cover.
+    if let Some(rest) = index.clusters.find(COUNTRYSIDE_KEY) {
+        let mut heavy: Vec<_> = rest.leaves.iter().map(|&i| &leaves[i as usize]).collect();
+        heavy.sort_by_key(|l| std::cmp::Reverse(l.count));
+        for l in heavy.iter().take(8) {
+            println!(
+                "  unassigned: level {} at ({:.0}, {:.0}) holds {}",
+                l.level, l.x, l.y, l.count
+            );
+        }
+    }
+}
+
+/// What each zone's models weigh once compiled, measured against the real base
+/// game. Slow (it compiles every distinct model of the zone, a worker-count at a
+/// time, and keeps none of them) and the numbers are the point: they say whether
+/// loading a whole zone is something a machine can do. `ASTRAMAPPER_ZONES`
+/// (comma-separated keys) narrows it.
+///
+/// ```text
+/// cargo test -p astramapper --release --test world_gate -- --ignored --nocapture zone_cluster_model
+/// ```
+#[test]
+#[ignore = "needs a local GTA V install; compiles gigabytes of models"]
+fn zone_cluster_model_sizes_over_the_base_game() {
+    use astramapper_lib::cells::PartitionParams;
+    use astramapper_lib::placements::{decode, encode};
+    use astramapper_lib::textures::GpuCaps;
+    use astramapper_lib::world_index::WorldIndex;
+
+    let (manager, keys) = scan();
+    let archetypes = cw_core::filetypes::index_archetypes(&manager, &keys);
+    let names = manager.index_names();
+    let decoded: Vec<_> = ymaps_in_group(&manager, "base")
+        .iter()
+        .filter_map(|(path, _)| {
+            let map =
+                read_world_map(path, &keys, &manager, Some(&archetypes.mlo), Some(&names)).ok()?;
+            decode(&encode(&map).ok()?).ok()
+        })
+        .collect();
+    let index =
+        WorldIndex::build("gate", "base", &decoded, 0, PartitionParams::default()).expect("build");
+    let only: Option<Vec<String>> = std::env::var("ASTRAMAPPER_ZONES")
+        .ok()
+        .map(|v| v.split(',').map(|s| s.trim().to_string()).collect());
+
+    let mut total = 0u64;
+    for cluster in &index.clusters.list {
+        if cluster.leaf_count == 0 {
+            continue;
+        }
+        if let Some(only) = &only {
+            if !only.contains(&cluster.key) {
+                continue;
+            }
+        }
+        let measured = index.measure_cluster(
+            cluster,
+            |name| find_model_for(&manager, name),
+            |path| {
+                compile_world_model(path, &keys, &manager, Some(&archetypes), GpuCaps::default())
+                    .ok()
+                    .map(|b| b.len())
+            },
+        );
+        total += measured.bytes;
+        println!(
+            "{:<14} {:>5} cells {:>6} models -> {:>5} files ({} unresolved, {} failed): \
+             {:.2} GB, largest {:.1} MB, {:.0}s",
+            cluster.name,
+            cluster.leaf_count,
+            measured.models,
+            measured.files,
+            measured.unresolved,
+            measured.failed,
+            measured.bytes as f64 / 1_073_741_824.0,
+            measured.largest as f64 / 1_048_576.0,
+            measured.millis as f64 / 1000.0,
+        );
+    }
+    println!(
+        "all measured zones: {:.2} GB (a model used in two zones counts in both)",
+        total as f64 / 1_073_741_824.0
+    );
+}
+
+/// Which base maps fail to read, and why.
+#[test]
+#[ignore = "needs a local GTA V install"]
+fn unreadable_base_maps() {
+    let (manager, keys) = scan();
+    let archetypes = cw_core::filetypes::index_archetypes(&manager, &keys);
+    let names = manager.index_names();
+    for (path, _) in ymaps_in_group(&manager, "base") {
+        if let Err(e) = read_world_map(&path, &keys, &manager, Some(&archetypes.mlo), Some(&names))
+        {
+            println!("FAILED {path}: {e}");
+        }
+    }
+}
+
+/// How much of the ground the name tokens find, against the shader that draws
+/// it. A model is ground when a part binds a `terrain_cb_w_4lyr` layer; the
+/// terrain pseudo-cell holds only the placements whose archetype name has a
+/// terrain token, so the rest of the ground lives in ordinary cells and leaves
+/// with them.
+///
+/// ```text
+/// cargo test -p astramapper --release --test world_gate -- --ignored --nocapture ground_census
+/// ```
+#[test]
+#[ignore = "needs a local GTA V install; parses every placed model"]
+fn ground_census_over_the_base_game() {
+    use astramapper_lib::cells::PartitionParams;
+    use astramapper_lib::placements::{decode, encode};
+    use astramapper_lib::world_index::{is_terrain_name, WorldIndex};
+    use cw_core::filetype::FileKind;
+    use cw_core::resources::drawable::TERRAIN_LAYER_SAMPLERS;
+    use cw_core::resources::read_named_drawables;
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::Mutex;
+
+    let (manager, keys) = scan();
+    let archetypes = cw_core::filetypes::index_archetypes(&manager, &keys);
+    let names = manager.index_names();
+    let decoded: Vec<_> = ymaps_in_group(&manager, "base")
+        .iter()
+        .filter_map(|(path, _)| {
+            let map =
+                read_world_map(path, &keys, &manager, Some(&archetypes.mlo), Some(&names)).ok()?;
+            decode(&encode(&map).ok()?).ok()
+        })
+        .collect();
+    let index =
+        WorldIndex::build("gate", "base", &decoded, 0, PartitionParams::default()).expect("build");
+
+    // Placements per archetype name.
+    let mut per_name = vec![0usize; index.store.names.len()];
+    for &name in &index.store.name_of {
+        per_name[name as usize] += 1;
+    }
+    // One model file may serve several names.
+    let mut by_path: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (id, name) in index.store.names.iter().enumerate() {
+        if let Some(path) = find_model_for(&manager, name) {
+            by_path.entry(path).or_default().push(id);
+        }
+    }
+    let paths: Vec<&String> = by_path.keys().collect();
+    println!(
+        "{} names, {} model files",
+        index.store.names.len(),
+        paths.len()
+    );
+
+    let ground: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
+    let sizes: Mutex<BTreeMap<String, (usize, usize)>> = Mutex::new(BTreeMap::new());
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        for chunk in paths.chunks(paths.len().div_ceil(8).max(1)) {
+            let (manager, keys, ground, sizes) = (&manager, &keys, &ground, &sizes);
+            scope.spawn(move || {
+                for path in chunk {
+                    let Some(entry_ref) = manager.find(path) else {
+                        continue;
+                    };
+                    let entry = manager.entry(entry_ref);
+                    let kind = FileKind::from_name(&entry.name_lower);
+                    if !matches!(kind, FileKind::Model | FileKind::ModelDictionary) {
+                        continue;
+                    }
+                    let Some((system_size, _)) = entry.resource_segments() else {
+                        continue;
+                    };
+                    let Ok(data) = manager.extract(entry_ref, keys) else {
+                        continue;
+                    };
+                    let Ok(named) = read_named_drawables(kind, &data, system_size) else {
+                        continue;
+                    };
+                    let is_ground = named.iter().any(|d| {
+                        d.drawable.shaders.iter().any(|s| {
+                            TERRAIN_LAYER_SAMPLERS
+                                .iter()
+                                .any(|param| s.texture_for(*param).is_some())
+                        })
+                    });
+                    if is_ground {
+                        ground.lock().unwrap().insert((*path).clone());
+                        // Geometry bytes: every LOD, and the coarsest alone.
+                        let (mut full, mut coarse) = (0usize, 0usize);
+                        for d in &named {
+                            let bundles = cw_core::mesh::MeshBundle::all(&d.drawable);
+                            let size = |b: &cw_core::mesh::MeshBundle| -> usize {
+                                b.parts
+                                    .iter()
+                                    .map(|p| {
+                                        p.positions.len()
+                                            + p.normals.as_ref().map_or(0, |n| n.len())
+                                            + p.uvs.as_ref().map_or(0, |n| n.len())
+                                            + p.colours.as_ref().map_or(0, |n| n.len())
+                                            + p.uvs1.as_ref().map_or(0, |n| n.len())
+                                            + p.indices.len() / 2
+                                    })
+                                    .sum()
+                            };
+                            full += bundles.iter().map(size).sum::<usize>();
+                            coarse += bundles.last().map_or(0, size);
+                        }
+                        sizes
+                            .lock()
+                            .unwrap()
+                            .insert((*path).clone(), (full, coarse));
+                    }
+                }
+            });
+        }
+    });
+    let ground = ground.into_inner().unwrap();
+    let sizes = sizes.into_inner().unwrap();
+    let (full, coarse): (usize, usize) = sizes.values().fold((0, 0), |a, v| (a.0 + v.0, a.1 + v.1));
+    println!(
+        "ground geometry: {:.2} GB with every LOD, {:.2} GB the coarsest LOD alone",
+        full as f64 / 1e9,
+        coarse as f64 / 1e9
+    );
+    println!(
+        "{} ground model files in {:.0}s",
+        ground.len(),
+        started.elapsed().as_secs_f64()
+    );
+
+    let (mut shader_names, mut shader_placements) = (0usize, 0usize);
+    let (mut token_names, mut token_placements) = (0usize, 0usize);
+    let (mut both_names, mut both_placements) = (0usize, 0usize);
+    let mut missed: Vec<(usize, &str)> = Vec::new();
+    for (path, ids) in &by_path {
+        let is_ground = ground.contains(path);
+        for &id in ids {
+            let n = per_name[id];
+            let token = is_terrain_name(&index.store.names[id]);
+            if is_ground {
+                shader_names += 1;
+                shader_placements += n;
+            }
+            if token {
+                token_names += 1;
+                token_placements += n;
+            }
+            if is_ground && token {
+                both_names += 1;
+                both_placements += n;
+            }
+            if is_ground && !token {
+                missed.push((n, index.store.names[id].as_str()));
+            }
+        }
+    }
+    println!(
+        "ground by shader: {shader_names} names, {shader_placements} placements; \
+         by name token: {token_names} / {token_placements}; both: {both_names} / {both_placements}"
+    );
+    // Geometry the whole-map layer would add if it followed the shader.
+    let mut extra = 0usize;
+    let mut biggest: Vec<(usize, &str, usize)> = Vec::new();
+    for (path, ids) in &by_path {
+        let Some(&(full, _)) = sizes.get(path) else {
+            continue;
+        };
+        for &id in ids {
+            if !is_terrain_name(&index.store.names[id]) {
+                extra += full;
+                biggest.push((full, index.store.names[id].as_str(), per_name[id]));
+            }
+        }
+    }
+    biggest.sort_by_key(|a| std::cmp::Reverse(a.0));
+    println!(
+        "ground geometry the token layer misses: {:.2} GB over {} names",
+        extra as f64 / 1e9,
+        biggest.len()
+    );
+    for (bytes, name, n) in biggest.iter().take(8) {
+        println!(
+            "  largest missed: {name} x{n} {:.1} MB",
+            *bytes as f64 / 1e6
+        );
+    }
+    missed.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (n, name) in missed.iter().take(25) {
+        println!("  ground, no token: {name} x{n}");
+    }
+}
+
+/// What a ground model's parts bind: which layers, under which names, and what
+/// the vertex colours look like. A diagnostic for the terrain blend.
+///
+/// ```text
+/// cargo test -p astramapper --release --test world_gate -- --ignored --nocapture ground_blend_probe
+/// ```
+#[test]
+#[ignore = "needs a local GTA V install"]
+fn ground_blend_probe() {
+    use astramapper_lib::textures::GpuCaps;
+    let (manager, keys) = scan();
+    let archetypes = cw_core::filetypes::index_archetypes(&manager, &keys);
+    for name in [
+        "ch1_05_land5",
+        "cs1_11b_land_01",
+        "hw1_07_grnd_c",
+        "ch2_04_land02b",
+    ] {
+        let Some(path) = find_model_for(&manager, name) else {
+            println!("{name}: no model");
+            continue;
+        };
+        let bytes = compile_world_model(
+            &path,
+            &keys,
+            &manager,
+            Some(&archetypes),
+            GpuCaps::default(),
+        )
+        .expect("compile");
+        let meta_len = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+        let meta: serde_json::Value = serde_json::from_slice(&bytes[64..64 + meta_len]).unwrap();
+        let names: std::collections::HashMap<u64, String> = meta["textures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                (
+                    t["hash"].as_u64().unwrap(),
+                    t["name"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        println!("== {name} ({path})");
+        for d in meta["drawables"].as_array().unwrap() {
+            for (li, lod) in d["lods"].as_array().unwrap().iter().enumerate() {
+                for part in lod["parts"].as_array().unwrap() {
+                    let layers: Vec<String> = part["layers"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .map(|h| {
+                                    h.as_u64()
+                                        .map(|h| names.get(&h).cloned().unwrap_or(format!("?{h}")))
+                                        .unwrap_or("-".into())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    println!(
+                        "  lod{li} {} shader {} diffuse {:?} layers {:?} mask {:?} colours {} uvs1 {}",
+                        part["name"],
+                        part["shader"],
+                        part["diffuse"].as_u64().and_then(|h| names.get(&h)),
+                        layers,
+                        part["mask"].as_u64().and_then(|h| names.get(&h)),
+                        !part["colours"].is_null(),
+                        !part["uvs1"].is_null(),
+                    );
+                }
+            }
+        }
+    }
+}

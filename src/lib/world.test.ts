@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { columnsFromPlaced, type PlacementColumns } from "./world/columns";
+import { ARCHETYPE_CLASS, columnsFromPlaced, type PlacementColumns } from "./world/columns";
 import {
   applyEdit,
   axisRotate,
@@ -18,6 +18,7 @@ import {
   placementScale,
   popHistory,
   serializeProject,
+  STREAM_VIEW_NEAR,
   stillStreamWanted,
   streamingDecision,
   streamPenalty,
@@ -61,8 +62,12 @@ function entry(key: string, positions: readonly (readonly [number, number, numbe
  * wrappers are exercised by `src-tauri/tests/world_gate.rs`.
  */
 describe("placementScale", () => {
-  test("maps the ground-plane scale onto the world's X and Z", () => {
-    expect(placementScale(2, 5)).toEqual([2, 5, 2]);
+  // The matrix is composed in the world group's own space, which is the
+  // game's Z-up space (the group's -PI/2 turn is applied after), so the
+  // ground-plane scale is X and Y and the height scale is Z. `YmapEntityDef`
+  // builds `Vector3(scaleXY, scaleXY, scaleZ)`.
+  test("applies the ground-plane scale to X and Y and the height scale to Z", () => {
+    expect(placementScale(2, 5)).toEqual([2, 2, 5]);
   });
 
   test("keeps a uniform scale uniform", () => {
@@ -405,6 +410,56 @@ describe("streamPenalty", () => {
     ]);
   });
 
+  describe("archetype class from the data (#9)", () => {
+    const classed = (name: string, archetypeClass: number, lodLevel = "HD") =>
+      streamPenalty({ ...entryFixture, name, lodLevel, archetypeClass });
+
+    test("a decal or vegetation class decides without any name token", () => {
+      expect(classed("ap1_01_c_puds_06", ARCHETYPE_CLASS.decal)).toBe(STREAM_PHASE_PENALTY.decal);
+      expect(classed("prop_coral_kelp_01", ARCHETYPE_CLASS.vegetation)).toBe(
+        STREAM_PHASE_PENALTY.vegetation,
+      );
+      // Whatever the LOD tier: the class is about what the thing is.
+      expect(classed("ap1_01_c_puds_06", ARCHETYPE_CLASS.decal, "SLOD2")).toBe(
+        STREAM_PHASE_PENALTY.decal,
+      );
+    });
+
+    test("the data wins over a name that says something else", () => {
+      expect(classed("prop_tree_card", ARCHETYPE_CLASS.decal)).toBe(STREAM_PHASE_PENALTY.decal);
+      expect(classed("v_decal_road_02", ARCHETYPE_CLASS.vegetation)).toBe(
+        STREAM_PHASE_PENALTY.vegetation,
+      );
+    });
+
+    test("no class, or an absent one, falls back to the name tokens", () => {
+      expect(classed("prop_tree_oak_01", ARCHETYPE_CLASS.none)).toBe(
+        STREAM_PHASE_PENALTY.vegetation,
+      );
+      expect(penalty("v_decal_road_02")).toBe(STREAM_PHASE_PENALTY.decal);
+      expect(classed("prop_building_01", ARCHETYPE_CLASS.none)).toBe(
+        STREAM_PHASE_PENALTY.structure,
+      );
+    });
+
+    test("terrain stays on its name: no archetype data identifies ground", () => {
+      expect(classed("cs1_01_terrain_a", ARCHETYPE_CLASS.vegetation)).toBe(
+        STREAM_PHASE_PENALTY.terrain,
+      );
+    });
+
+    test("the ground class, set from the shaders, is terrain whatever the name", () => {
+      expect(classed("ch2_04_land02b", ARCHETYPE_CLASS.ground)).toBe(STREAM_PHASE_PENALTY.terrain);
+      expect(classed("prop_building_01", ARCHETYPE_CLASS.ground)).toBe(
+        STREAM_PHASE_PENALTY.terrain,
+      );
+    });
+
+    test("an unknown class number is ignored rather than trusted", () => {
+      expect(classed("prop_building_01", 99)).toBe(STREAM_PHASE_PENALTY.structure);
+    });
+  });
+
   test("matches whole name tokens, not substrings", () => {
     // `powerplant` and `terrace` contain plant / ter but are neither.
     expect(penalty("prop_powerplant_01")).toBe(STREAM_PHASE_PENALTY.structure);
@@ -427,6 +482,23 @@ describe("streamingDecision", () => {
     // terrain first although it is farther than the tree; the tree last
     // although it is nearer than the far building.
     expect(names).toEqual([3, 0, 2, 1]);
+  });
+
+  test("a classified decal and vegetation load in their phases though their names say nothing", () => {
+    const classed = (name: string, index: number, x: number, archetypeClass: number): Placed => ({
+      ...placedAtXy(name, index, x, 0),
+      archetypeClass,
+    });
+    const entries = [
+      regionEntryOf("m1", [
+        classed("prop_kelp_01", 0, 10, ARCHETYPE_CLASS.vegetation),
+        classed("ap1_puddle_a", 1, 20, ARCHETYPE_CLASS.decal),
+        placedAtXy("prop_building_01", 2, 80, 0),
+      ]),
+    ];
+    const { load } = streamingDecision([0, 0, 0], entries, new Set(), new Set(), 4);
+    // structure, then the decal, then the vegetation, though the kelp is nearest.
+    expect(load.map((c) => c.entityIndex)).toEqual([2, 1, 0]);
   });
 
   const region = (
@@ -488,6 +560,30 @@ describe("streamingDecision", () => {
         4,
       );
       expect(decision.load).toEqual([]);
+    });
+
+    test("ground the shaders found is not asked for past its budget's reach; a terrain name always is", () => {
+      const ground = (name: string, index: number, x: number) => ({
+        ...placedAtXy(name, index, x, 0),
+        archetypeClass: ARCHETYPE_CLASS.ground,
+      });
+      const entries = [
+        region("m1", [
+          ground("ch2_04_land02b", 0, 500),
+          ground("ch2_04_land03", 1, 5_000),
+          ground("terrain_far", 2, 5_000),
+        ]),
+      ];
+      const decision = streamingDecision([0, 0, 0], entries, new Set(), new Set(), 4, null, 1_000);
+      expect(new Set(decision.load.map((c) => c.entityIndex))).toEqual(new Set([0, 2]));
+
+      const box = { extentsMin: [0, 0, 0], extentsMax: [100, 100, 100] } as const;
+      const far = ground("ch2_04_land03", 1, 5_000);
+      expect(stillStreamWanted([0, 0, 0], box, far, null, 1_000)).toBe(false);
+      expect(stillStreamWanted([0, 0, 0], box, far, null, 10_000)).toBe(true);
+      expect(stillStreamWanted([0, 0, 0], box, ground("terrain_far", 2, 5_000), null, 1_000)).toBe(
+        true,
+      );
     });
 
     test("a waiting terrain request stays wanted wherever the camera goes", () => {
@@ -655,6 +751,67 @@ describe("streamingDecision", () => {
 
       expect(decision.load).toHaveLength(1);
       expect(decision.load[0]!.inView).toBe(false);
+    });
+
+    describe("off-view radius", () => {
+      // HD at lodDist 100: radius 700, off-view cut 350, unload at 1050.
+      test("an entity behind the camera loads only inside half its radius", () => {
+        const entries = [
+          region("m1", [placedAtXy("m1", 0, -300, 0), placedAtXy("m1", 1, -500, 0)]),
+        ];
+        const decision = streamingDecision([0, 0, 0], entries, new Set(), new Set(), 4, lookingAlongX);
+        expect(decision.load.map((c) => c.entityIndex)).toEqual([0]);
+      });
+
+      test("the same entity ahead of the camera loads out to its full radius", () => {
+        const entries = [region("m1", [placedAtXy("m1", 0, 500, 0), placedAtXy("m1", 1, 650, 0)])];
+        const decision = streamingDecision([0, 0, 0], entries, new Set(), new Set(), 4, lookingAlongX);
+        expect(decision.load.map((c) => c.entityIndex)).toEqual([0, 1]);
+      });
+
+      test("without a view the whole sphere is a candidate", () => {
+        const entries = [region("m1", [placedAtXy("m1", 0, -500, 0)])];
+        const decision = streamingDecision([0, 0, 0], entries, new Set(), new Set(), 4);
+        expect(decision.load.map((c) => c.entityIndex)).toEqual([0]);
+      });
+
+      test("inside the near radius is on screen whatever the angle", () => {
+        const entries = [region("m1", [placedAtXy("m1", 0, -STREAM_VIEW_NEAR + 1, 0)])];
+        const decision = streamingDecision([0, 0, 0], entries, new Set(), new Set(), 4, lookingAlongX);
+        expect(decision.load[0]!.inView).toBe(true);
+      });
+
+      test("scales with the tier: a coarse LOD placement reaches further behind", () => {
+        const far = { ...placedAtXy("m1", 0, -600, 0), lodLevel: "LOD" }; // radius 1400, cut 700
+        const entries = [region("m1", [far])];
+        const decision = streamingDecision([0, 0, 0], entries, new Set(), new Set(), 4, lookingAlongX);
+        expect(decision.load.map((c) => c.entityIndex)).toEqual([0]);
+      });
+
+      test("terrain behind the camera is still wanted at any distance", () => {
+        const entries = [region("m1", [placedAtXy("terrain_a", 0, -5_000, 0)])];
+        const decision = streamingDecision([0, 0, 0], entries, new Set(), new Set(), 4, lookingAlongX);
+        expect(decision.load.map((c) => c.entityIndex)).toEqual([0]);
+      });
+
+      test("a loaded entity out of view but inside its radius is kept, not reloaded", () => {
+        const entries = [region("m1", [placedAtXy("m1", 0, -500, 0)])];
+        const decision = streamingDecision([0, 0, 0], entries, new Set(["m1:0"]), new Set(), 4, lookingAlongX);
+        expect(decision.unload).toEqual([]);
+        expect(decision.load).toEqual([]);
+      });
+
+      test("a waiting request goes stale once its entity is off view and past the cut", () => {
+        const box = { extentsMin: [0, 0, 0], extentsMax: [100, 100, 100] } as const;
+        const behindFar = placedAtXy("prop_building_01", 0, -500, 0);
+        const behindNear = placedAtXy("prop_building_01", 1, -300, 0);
+        const ahead = placedAtXy("prop_building_01", 2, 500, 0);
+        expect(stillStreamWanted([0, 0, 0], box, behindFar, lookingAlongX)).toBe(false);
+        expect(stillStreamWanted([0, 0, 0], box, behindNear, lookingAlongX)).toBe(true);
+        expect(stillStreamWanted([0, 0, 0], box, ahead, lookingAlongX)).toBe(true);
+        // Without a view the sphere alone decides, as before.
+        expect(stillStreamWanted([0, 0, 0], box, behindFar)).toBe(true);
+      });
     });
 
     /** The view decides order, never what unloads — otherwise turning the
