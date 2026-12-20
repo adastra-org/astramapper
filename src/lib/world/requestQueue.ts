@@ -38,7 +38,11 @@ export class RequestQueue<D = undefined> {
 
   constructor(
     private readonly limit: number,
-    private readonly onChange?: (state: { active: number; waiting: number; dropped: number }) => void,
+    private readonly onChange?: (state: {
+      active: number;
+      waiting: number;
+      dropped: number;
+    }) => void,
   ) {}
 
   get active(): number {
@@ -75,11 +79,20 @@ export class RequestQueue<D = undefined> {
           this.running += 1;
           this.changed();
           // An async wrapper, so a task that throws before it returns a promise
-          // still frees its slot.
-          (async () => task())().then(resolve, reject).finally(() => {
-            this.running -= 1;
-            this.pump();
-          });
+          // still frees its slot. Free the slot before settling the caller's
+          // promise: once `await` resumes, `active` must already reflect it.
+          (async () => task())().then(
+            (value) => {
+              this.running -= 1;
+              this.pump();
+              resolve(value);
+            },
+            (error) => {
+              this.running -= 1;
+              this.pump();
+              reject(error);
+            },
+          );
         },
         drop: () => {
           this.dropped += 1;
